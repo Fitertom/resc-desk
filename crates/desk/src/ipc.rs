@@ -154,6 +154,28 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
             let y: f64 = arg(1)?.parse().map_err(|_| "bad y")?;
             input::pointer_motion(d, x, y, t);
         }
+        // Where the pointer is, on what, and the games' locks and confinements.
+        "pointer" => {
+            out.push_str(&format!("at {:.1},{:.1} focus={:?} kb={:?}\n", d.seat.x, d.seat.y, d.seat.ptr_focus.map(|k| k.idx), d.seat.kb_focus.map(|k| k.idx)));
+            if let Some(cl) = d.seat.ptr_focus.and_then(|k| d.surfaces.get(k)).and_then(|s| d.clients.get(s.client)) {
+                out.push_str(&format!("client pointers={} relative={}\n", cl.pointers.len(), cl.rel_pointers.len()));
+            }
+            for c in &d.constraints {
+                out.push_str(&format!(
+                    "{} surf={} active={} persistent={} spent={} hint={:?}\n",
+                    if c.lock { "lock" } else { "confine" },
+                    c.surf.idx,
+                    c.active,
+                    c.persistent,
+                    c.spent,
+                    c.hint
+                ));
+            }
+            for l in crate::constraint::log_lines() {
+                out.push_str(&l);
+                out.push('\n');
+            }
+        }
         // As the mouse moves it: relative, through a game's lock or confinement.
         "nudge" => {
             let dx: f64 = arg(0)?.parse().map_err(|_| "bad dx")?;

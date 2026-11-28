@@ -28,6 +28,24 @@ pub struct Constraint {
     pub hint: Option<(f64, f64)>,
 }
 
+/// What the locks did lately, for `ctl pointer`: when a game says the mouse misbehaves.
+static LOG: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn log(d: &Desk, msg: String) {
+    let line = format!("{:>10} at {:.0},{:.0} {msg}", d.now_ms(), d.seat.x, d.seat.y);
+    if let Ok(mut l) = LOG.lock() {
+        if l.len() >= 300 {
+            l.pop_front();
+        }
+        l.push_back(line);
+    }
+}
+
+/// The log, oldest first.
+pub fn log_lines() -> Vec<String> {
+    LOG.lock().map(|l| l.iter().cloned().collect()).unwrap_or_default()
+}
+
 /// zwp_pointer_constraints_v1 error: already_constrained.
 const ALREADY_CONSTRAINED: u32 = 1;
 
@@ -38,6 +56,7 @@ pub fn create(d: &mut Desk, ck: CKey, mgr: ObjId, id: ObjId, surf: SKey, lock: b
         return false;
     }
     d.constraints.push(Constraint { ck, id, surf, lock, persistent: lifetime == 2, active: false, spent: false, hint: None });
+    log(d, format!("new {} surf={} persistent={}", if lock { "lock" } else { "confine" }, surf.idx, lifetime == 2));
     update(d);
     true
 }
@@ -46,6 +65,7 @@ pub fn create(d: &mut Desk, ck: CKey, mgr: ObjId, id: ObjId, surf: SKey, lock: b
 pub fn destroy(d: &mut Desk, ck: CKey, id: ObjId) {
     let Some(i) = d.constraints.iter().position(|c| c.ck == ck && c.id == id) else { return };
     let c = d.constraints.remove(i);
+    log(d, format!("gone {} surf={} active={} hint={:?}", if c.lock { "lock" } else { "confine" }, c.surf.idx, c.active, c.hint));
     if c.active && c.lock {
         leave_at_hint(d, &c);
     }
@@ -80,6 +100,20 @@ pub fn update(d: &mut Desk) {
         let want = !c.spent && !busy && d.surfaces.contains(c.surf) && d.seat.ptr_focus == Some(c.surf) && grab_ok(c.surf) && kb_win.is_some() && kb_win == d.window_of(c.surf);
         if want != c.active {
             changes.push((i, want));
+            let why = if want {
+                String::new()
+            } else {
+                format!(
+                    " (spent={} shell={} focus={:?} grab_ok={} kb={:?} win={:?})",
+                    c.spent,
+                    busy,
+                    d.seat.ptr_focus.map(|k| k.idx),
+                    grab_ok(c.surf),
+                    kb_win.map(|w| w.idx),
+                    d.window_of(c.surf).map(|w| w.idx)
+                )
+            };
+            log(d, format!("{} {} surf={}{why}", if want { "on" } else { "off" }, if c.lock { "lock" } else { "confine" }, c.surf.idx));
         }
     }
     for (i, on) in changes {
@@ -110,6 +144,7 @@ fn leave_at_hint(d: &mut Desk, c: &Constraint) {
     let Some((ox, oy)) = d.surface_origin(c.surf) else { return };
     let (x, y) = (ox as f64 + hx, oy as f64 + hy);
     if d.output_at(x, y).is_some() {
+        log(d, format!("pointer to the hint {x:.0},{y:.0}"));
         let t = d.now_ms();
         crate::input::pointer_motion(d, x, y, t);
     }
