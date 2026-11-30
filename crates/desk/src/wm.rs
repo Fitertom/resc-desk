@@ -634,6 +634,8 @@ pub fn raise(d: &mut Desk, wk: WKey) {
         d.stack.insert(0, wk);
         return;
     }
+    // From under others: it surfaces through them (GPU path).
+    crate::surfacing::start(d, wk);
     d.stack.retain(|k| *k != wk);
     d.stack.push(wk);
     // Transient children stay above their parent.

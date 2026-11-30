@@ -57,6 +57,8 @@ pub struct Overlay {
     pub life: crate::life::Life,
     /// Alt+Tab's drops (alttab.rs; GPU path).
     pub alttab: Option<Box<crate::alttab::At>>,
+    /// A window surfacing through those it was under (surfacing.rs; GPU path).
+    pub surfacing: Option<crate::surfacing::Surfacing>,
 }
 
 pub struct Desk {

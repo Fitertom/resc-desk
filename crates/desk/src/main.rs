@@ -12,6 +12,7 @@ mod backend;
 mod bt;
 mod cal;
 mod chime;
+mod surfacing;
 mod clipboard;
 mod client;
 mod clock;

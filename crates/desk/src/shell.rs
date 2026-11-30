@@ -1427,6 +1427,7 @@ pub fn tick(d: &mut Desk) -> bool {
     }
     moving |= peek_tick(d, dt as f32);
     moving |= crate::winanim::tick(d, dt as f32);
+    moving |= crate::surfacing::tick(d, dt as f32);
     moving |= crate::life::tick(d, dt as f32);
     moving |= crate::alttab::tick(d, dt as f32);
     moving |= crate::startanim::tick(d, dt as f32);

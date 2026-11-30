@@ -479,6 +479,8 @@ fn drawn_stack(d: &Desk, morphs: bool) -> Vec<WKey> {
     // A window on its way into its button stays on top until it gets there (the next one,
     // focused and raised, would otherwise hide it).
     if morphs {
+        // One surfacing through others is still where it was (surfacing.rs).
+        crate::surfacing::order(d, &mut v);
         v.sort_by_key(|k| crate::winanim::shown(d, *k));
     }
     v
@@ -797,6 +799,9 @@ pub enum GpuItem {
     /// A client surface: its rect on the output (logical), the window's rounded clip, and
     /// the window (moving with it when it grows or shrinks, winanim.rs).
     Surface(SKey, Rect, Option<(Rect, i32)>, Option<WKey>),
+    /// A window surfacing (surfacing.rs): what follows is its picture again, on top, clipped
+    /// to its front (logical rect, radius), and the front's glass band (logical px).
+    Front(WKey, Rect, i32, f32),
 }
 
 /// The windows part of the scene for the GPU: frames and surfaces, bottom to top.
@@ -813,6 +818,29 @@ pub fn gpu_items(d: &Desk, oi: usize) -> Vec<GpuItem> {
             }
             Elem::Surface(sk) => v.push(GpuItem::Surface(sk, item.rect, item.round, item.win)),
             _ => {}
+        }
+    }
+    // A window surfacing: its picture again over everything, inside its front.
+    if let Some((wk, front, rad, band)) = crate::surfacing::front(d) {
+        let orect = d.outputs[oi].rect();
+        if let (Some(w), Some(frame)) = (d.windows.get(wk), wm::frame_rect(d, wk)) {
+            if front.overlaps(&orect) {
+                v.push(GpuItem::Front(wk, front, rad, band));
+                if w.ssd || shell::dressed(w) {
+                    v.push(GpuItem::Frame(wk));
+                }
+                let inset = if w.ssd { shell::BORDER } else { 0 };
+                let clip = (front.intersect(&frame.inflate(-inset)), (rad - inset).max(1));
+                let mut items = Vec::new();
+                push_tree_p(d, w.surf, &mut items, Some(clip), true);
+                for it in items {
+                    if let Elem::Surface(sk) = it.elem {
+                        // (Popups keep their own place: only what lies in the front shows.)
+                        let round = Some(it.round.map_or(clip, |(r, rr)| (r.intersect(&clip.0), rr.max(clip.1))));
+                        v.push(GpuItem::Surface(sk, it.rect, round, Some(wk)));
+                    }
+                }
+            }
         }
     }
     v

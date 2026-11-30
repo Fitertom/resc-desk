@@ -1710,10 +1710,13 @@ impl Gpu {
         let m_px = crate::glass::margin(xf.scale as f32);
         // Glass the damage widens to (and what of it a window's opaque content covers).
         let mut zones: Vec<(Rect, [Rect; 2])> = Vec::new();
+        // A window surfacing (surfacing.rs): its picture again from here, inside its front.
+        let mut front: Option<(WKey, Rect, i32, f32)> = None;
         for it in items {
             let win = match it {
                 GpuItem::Frame(wk) => Some(wk),
                 GpuItem::Surface(_, _, _, w) => w,
+                GpuItem::Front(wk, ..) => Some(wk),
             };
             let pose = win.and_then(pose_of);
             if let (Some(wk), Some(p)) = (win, pose.as_ref()) {
@@ -1726,6 +1729,20 @@ impl Gpu {
                 }
             }
             match it {
+                GpuItem::Front(wk, r, rad, band) => front = Some((wk, r, rad, band)),
+                GpuItem::Frame(wk) if front.is_some_and(|f| f.0 == wk) => {
+                    // The surfacing window's frame again, its glass and picture inside its front.
+                    let f = front.unwrap();
+                    if let Some(mut op) = window_glass(d, wk, xf, draws.len()) {
+                        op.clip = Some(xf.r(f.1));
+                        zones.push((op.rect, op.cover));
+                        win_ops.push(op);
+                    }
+                    if let Some((set, at)) = unsafe { self.sync_frame(d, k, wk, xf, &mut ups)? } {
+                        draws.push(Draw::Tex { set, dst: at, uv: [0.0, 0.0, 1.0, 1.0], round: round_pc(xf, Some((f.1, f.2))), alpha: 1.0 });
+                        gens.push(self.outs[k].frames.get(&wk).map_or(0, |f| f.key));
+                    }
+                }
                 GpuItem::Frame(wk) => {
                     if pose.is_some() {
                         // Its frame is the drop now: kept for when it lands.
@@ -1839,6 +1856,15 @@ impl Gpu {
                     }
                 }
             }
+        }
+        // The surfacing front's band of clear glass: what of the window is there bends toward
+        // the front (it narrows to nothing as the front reaches the window's edges).
+        if let Some((wk, r, rad, band)) = front.filter(|f| f.3 > 0.5) {
+            let s = xf.scale as f32;
+            let frame = crate::wm::frame_rect(d, wk).map(|f| xf.r(f));
+            let op = GlassOp { rect: xf.r(r), radii: [rad as f32 * s; 4], layer: 0, before: draws.len(), tint: [0.0; 4], bezel: band * s, panel: false, cover: [Rect::default(); 2], drop: None, sigma: 0.0, clip: frame, ..Default::default() };
+            zones.push((op.rect, op.cover));
+            win_ops.push(op);
         }
         // Closed windows going away (life.rs): a drop each, over the windows, with the last
         // picture of its surfaces.
