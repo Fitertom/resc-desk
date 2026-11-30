@@ -1968,6 +1968,9 @@ impl Gpu {
         let mut taken: Vec<Rect> = Vec::new();
         let mut dropped: Vec<WKey> = Vec::new();
         let mut draws = Vec::with_capacity(items.len());
+        // Where a draw covers everything under it (an opaque surface at rest; inside its
+        // rounded corners): (its index in `draws`, the rect, physical).
+        let mut covers: Vec<(usize, Rect)> = Vec::new();
         // Clients' dma-bufs drawn this frame: (image, first use), and their fences.
         let mut dmas: Vec<(H, bool)> = Vec::new();
         let mut waits: Vec<H> = Vec::new();
@@ -2148,6 +2151,25 @@ impl Gpu {
                         None => (xf.r(r), round_pc(xf, round)),
                     };
                     if let Some(dr) = unsafe { self.surface_draw(d, sk, dst, round, 1.0, &mut ups, &mut dmas, &mut waits)? } {
+                        let solid = match &dr {
+                            Draw::Color { color, .. } => color[3] >= 1.0,
+                            Draw::Tex { .. } => d.surfaces.get(sk).is_some_and(|s| s.is_opaque()),
+                        };
+                        if pose.is_none() && solid {
+                            let c = if round[2] > 0.0 && round[3] > 0.0 {
+                                let rad = round[4].max(round[5]).ceil() as i32;
+                                let rr = Rect::new(round[0].ceil() as i32, round[1].ceil() as i32, round[2].floor() as i32, round[3].floor() as i32);
+                                // The middle band in full width and the middle column in full height.
+                                let band = Rect::from_edges(rr.x, rr.y + rad, rr.x1(), rr.y1() - rad).intersect(&dst);
+                                let col = Rect::from_edges(rr.x + rad, rr.y, rr.x1() - rad, rr.y1()).intersect(&dst);
+                                [band, col]
+                            } else {
+                                [dst, Rect::default()]
+                            };
+                            for r in c.into_iter().filter(|r| !r.is_empty()) {
+                                covers.push((draws.len(), r));
+                            }
+                        }
                         draws.push(dr);
                         gens.push(d.surfaces.get(sk).map_or(0, |s| s.gen));
                     }
@@ -2368,7 +2390,7 @@ impl Gpu {
             }
             self.write_instances(k, &ops, s);
             let to_scan = scan.as_ref().map(|(_, _, img, init, missed)| (*img, *init, missed.as_slice()));
-            captured = self.record(k, &ups, &lcopy, &rects, &ops, &draws, &[ldraws, l2draws], &dmas, s, lw.as_ref(), to_scan)?;
+            captured = self.record(k, &ups, &lcopy, &rects, &ops, &draws, &covers, &[ldraws, l2draws], &dmas, s, lw.as_ref(), to_scan)?;
             let stages = vec![stage::FRAGMENT; waits.len()];
             let si = SubmitInfo {
                 s_type: st::SUBMIT_INFO,
@@ -2946,7 +2968,7 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn record(&self, k: usize, ups: &[Upload], lcopy: &[Vec<Rect>; 2], rects: &[Rect], ops: &[GlassOp], draws: &[Draw], ldraws: &[Vec<Draw>; 2], dmas: &[(H, bool)], s: f32, live: Option<&LiveRec>, scan: Option<(H, bool, &[Rect])>) -> R<Vec<bool>> {
+    unsafe fn record(&self, k: usize, ups: &[Upload], lcopy: &[Vec<Rect>; 2], rects: &[Rect], ops: &[GlassOp], draws: &[Draw], covers: &[(usize, Rect)], ldraws: &[Vec<Draw>; 2], dmas: &[(H, bool)], s: f32, live: Option<&LiveRec>, scan: Option<(H, bool, &[Rect])>) -> R<Vec<bool>> {
         let mut captured = vec![false; ops.len()];
         let out = &self.outs[k];
         let (f, cmd) = (&self.f, self.cmd);
@@ -3012,13 +3034,18 @@ impl Gpu {
         let m = crate::glass::margin(s);
         for w in rects {
             self.begin_rendering(k, *w);
-            self.draw_full(bg, false);
+            // The topmost draw covering all of this rect: nothing under it is drawn (the
+            // wallpaper, windows, their glass).
+            let top = covers.iter().filter(|(_, c)| c.contains_rect(w)).map(|(i, _)| *i).max();
+            if top.is_none() {
+                self.draw_full(bg, false);
+            }
             // The windows, bottom to top; a window's glass right before it, over what is
             // below it by then.
-            let mut start = 0;
+            let mut start = top.unwrap_or(0);
             for (i, op) in ops.iter().enumerate() {
                 // (Under a window's opaque content its glass would not show.)
-                if op.layer != 0 || !op.rect.inflate(m).overlaps(w) || op.cover.iter().any(|c| c.contains_rect(w)) {
+                if op.layer != 0 || !op.rect.inflate(m).overlaps(w) || op.cover.iter().any(|c| c.contains_rect(w)) || top.is_some_and(|t| op.before <= t) {
                     continue;
                 }
                 self.draw_windows(k, &draws[start..op.before], *w);
@@ -3064,7 +3091,10 @@ impl Gpu {
                 }
                 // What lies right on that glass: the preview card's content; Alt+Tab's thumbnails.
                 self.draw_windows(k, &ldraws[gl - 1], *w);
-                self.draw_full(out.layers[gl - 1].2, true);
+                // The CPU layer, where it has anything (clear elsewhere).
+                if out.ext[gl - 1].iter().any(|e| e.overlaps(w)) {
+                    self.draw_full(out.layers[gl - 1].2, true);
+                }
             }
             (f.vkCmdEndRendering)(cmd);
         }
