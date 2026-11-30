@@ -50,17 +50,19 @@ enum Page {
     Displays,
     Sound,
     Bluetooth,
+    Net,
     Mouse,
     About,
 }
 
-const PAGES: [(Page, &str, &str); 8] = [
+const PAGES: [(Page, &str, &str); 9] = [
     (Page::Look, "Оформление", "preferences-desktop-theme"),
     (Page::Glass, "Стекло", "preferences-desktop-effects;preferences-system-windows;preferences-desktop-theme"),
     (Page::Wallpaper, "Обои", "preferences-desktop-wallpaper;preferences-desktop-background"),
     (Page::Displays, "Мониторы", "preferences-desktop-display"),
     (Page::Sound, "Звук", "preferences-desktop-sound;audio-volume-high;multimedia-volume-control"),
     (Page::Bluetooth, "Bluetooth", "bluetooth;preferences-system-bluetooth;bluetooth-active;blueman"),
+    (Page::Net, "Сеть", "network-wireless;preferences-system-network;network-workgroup"),
     (Page::Mouse, "Мышь", "input-mouse;preferences-desktop-peripherals;input-mouse-symbolic"),
     (Page::About, "О системе", "computer;help-about"),
 ];
@@ -146,6 +148,16 @@ enum Sw {
     LivePic,
     /// «Стекло» → «Отдельное приложение»: glass under all of the chosen app's window.
     AppGlass,
+    /// «Сеть»: the hotspot (net.rs).
+    Hotspot,
+}
+
+/// A text field: the mouse button's own action, the hotspot's name and password.
+#[derive(Clone, Copy, PartialEq)]
+enum Fld {
+    Mouse,
+    HsName,
+    HsPass,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -186,9 +198,13 @@ enum Ch {
     WallMon,
     /// «Стекло»: the app whose glass the cards below set, a list that drops down.
     App,
+    /// «Сеть»: the hotspot's band.
+    Band,
 }
 
-const ALL_CH: [Ch; 13] = [Ch::Launch, Ch::Close, Ch::Place, Ch::Project, Ch::Mon, Ch::Res, Ch::Hz, Ch::Rot, Ch::MBtn, Ch::MLayer, Ch::MAct, Ch::WallMon, Ch::App];
+const ALL_CH: [Ch; 14] = [Ch::Launch, Ch::Close, Ch::Place, Ch::Project, Ch::Mon, Ch::Res, Ch::Hz, Ch::Rot, Ch::MBtn, Ch::MLayer, Ch::MAct, Ch::WallMon, Ch::App, Ch::Band];
+
+const BANDS: [&str; 2] = ["2,4 ГГц — дальше бьёт и проходит сквозь стены", "5 ГГц — быстрее и с меньшей задержкой: для VR по воздуху"];
 
 const ROTATIONS: [&str; 4] = ["Без поворота", "90° — портрет", "180° — вверх ногами", "270° — портрет, наоборот"];
 
@@ -243,8 +259,9 @@ enum Ctl {
     Plane,
     /// Bluetooth devices: paired (false) or found nearby (true).
     Bt(bool),
-    /// «Мышь»: the chosen button's action as text (a macro, an autoclicker of one's own).
-    Edit,
+    /// A line of text: the chosen mouse button's action (a macro, an autoclicker of one's
+    /// own), the hotspot's name or password.
+    Edit(Fld),
     /// «Мышь»: the mouse drawn, its buttons named (mousepic.rs).
     MousePic,
 }
@@ -531,7 +548,7 @@ struct App {
     /// The chosen output (0) and input (1) device, flowing between rows.
     devs: [Option<Drop>; 2],
     /// The chosen option of each `Ch`, flowing between rows.
-    chs: [Option<Drop>; 13],
+    chs: [Option<Drop>; 14],
     /// «Обои»: 0 all the monitors, else the monitor (`m.mons[i - 1]`) whose own picture the tiles set.
     wall_mon: usize,
     /// The glass place the «Стекло» page sets.
@@ -546,8 +563,17 @@ struct App {
     mlayer: usize,
     /// «Своё действие»: the field, whether it is being typed in, and what was wrong.
     medit: crate::textedit::TextField,
-    medit_on: bool,
+    /// The field being typed in.
+    medit_on: Option<Fld>,
     medit_err: Option<String>,
+    /// «Сеть»: the hotspot as NetworkManager has it (None: not asked yet), what it will be
+    /// made with (name, password, 5 GHz), what went wrong, when it was last read.
+    hs: Option<crate::net::Hotspot>,
+    hs_want: (String, String, bool),
+    hs_err: Option<String>,
+    hs_read: u64,
+    /// Turned on at (ns), on 5 GHz: it has 15 s to come up.
+    hs_start: Option<(u64, bool)>,
     /// The mouse's picture as last drawn: the part lit, the size (physical px), the pixels.
     mpic: std::cell::RefCell<Option<(Option<&'static str>, usize, Vec<u32>)>>,
     /// The update: its state, and the thread's answer to come.
@@ -847,6 +873,7 @@ impl App {
             Ch::MBtn => self.mbtn,
             Ch::MLayer => self.mlayer,
             Ch::WallMon => self.wall_mon.min(self.m.mons.len()),
+            Ch::Band => self.hs_want.2 as usize,
             Ch::MAct => {
                 let cur = self.mbind(self.mbtn, self.mlayer);
                 MOUSE_ACTS.iter().position(|(_, s)| *s == cur).unwrap_or(MOUSE_ACTS.len())
@@ -894,12 +921,40 @@ impl App {
             .or_else(|| mp::hit((x as f32 - ox) / k, (y as f32 - sq.y as f32) / k));
         if let Some(b) = part.and_then(|p| p.bind).and_then(|n| crate::mousebind::BUTTONS.iter().position(|b| b.0 == n)) {
             self.mbtn = b;
-            self.medit_on = false;
+            self.medit_on = None;
         }
     }
 
-    /// «Своё действие»: Enter applies the text to the chosen button and layer.
+    /// Enter in a field: «Своё действие» goes to the chosen button and layer; the hotspot's
+    /// name or password to its profile.
     fn medit_apply(&mut self) {
+        match self.medit_on {
+            Some(Fld::HsName) => {
+                let t = self.medit.text().trim().to_string();
+                if t.is_empty() || t.len() > 32 {
+                    self.medit_err = Some("имя сети — от 1 до 32 байт".into());
+                    return;
+                }
+                self.hs_want.0 = t;
+                self.medit_on = None;
+                self.medit_err = None;
+                self.hs_apply(None);
+                return;
+            }
+            Some(Fld::HsPass) => {
+                let t = self.medit.text().to_string();
+                if t.len() < 8 || t.len() > 63 {
+                    self.medit_err = Some("пароль — от 8 до 63 символов".into());
+                    return;
+                }
+                self.hs_want.1 = t;
+                self.medit_on = None;
+                self.medit_err = None;
+                self.hs_apply(None);
+                return;
+            }
+            _ => {}
+        }
         let text = self.medit.text().trim().to_string();
         let act = crate::mousebind::Act::parse(&text);
         if act == crate::mousebind::Act::Default && !text.is_empty() && text != "default" {
@@ -908,20 +963,86 @@ impl App {
         }
         let Some(b) = crate::mousebind::BUTTONS.get(self.mbtn) else { return };
         send(&format!("mouse-bind {} {} {}", b.0, self.mlayer, act.spec()));
-        self.medit_on = false;
+        self.medit_on = None;
         self.medit_err = None;
         self.refresh();
     }
 
+    // ------------------------------------------------------------------ the hotspot
+
+    /// Reads the hotspot from NetworkManager; the first time, what it will be made with.
+    fn hs_refresh(&mut self) {
+        self.hs_read = sys::now_ns();
+        match crate::dbus::Bus::system().and_then(|mut b| crate::net::hotspot(&mut b)) {
+            Ok(h) => {
+                if self.hs.is_none() {
+                    self.hs_err = None;
+                    let psk = if h.psk.is_empty() { random_password() } else { h.psk.clone() };
+                    // Not made yet: 5 GHz (what VR over the air wants).
+                    self.hs_want = (h.ssid.clone(), psk, h.band5 || h.profile.is_none());
+                }
+                // Turned on: up, or given up on (NetworkManager failed it, or it hangs).
+                if let Some((t, band5)) = self.hs_start {
+                    let late = sys::now_ns().saturating_sub(t) > 15_000_000_000;
+                    match &h.active {
+                        Some((_, 2)) => self.hs_start = None,
+                        Some(_) if !late => {}
+                        _ => {
+                            self.hs_start = None;
+                            if h.active.is_some() {
+                                let (ssid, psk, b5) = self.hs_want.clone();
+                                let _ = crate::dbus::Bus::system().and_then(|mut b| crate::net::set_hotspot(&mut b, &ssid, &psk, b5, false));
+                            }
+                            let _ = band5;
+                            self.hs_err = Some(match crate::net::hotspot_missing() {
+                                Some(m) => m.into(),
+                                None => "Не включился. Подробности: journalctl -u NetworkManager".into(),
+                            });
+                            self.hs = Some(h);
+                            self.hs_refresh();
+                            return;
+                        }
+                    }
+                }
+                self.hs = Some(h);
+            }
+            Err(e) => {
+                self.hs = None;
+                self.hs_err = Some(format!("NetworkManager не отвечает: {e}"));
+            }
+        }
+    }
+
+    /// The profile made or changed to `hs_want`, and turned on or off (`on`; None: as it is).
+    fn hs_apply(&mut self, on: Option<bool>) {
+        let up = on.unwrap_or_else(|| self.hs.as_ref().is_some_and(|h| h.active.is_some()));
+        let (ssid, psk, band5) = self.hs_want.clone();
+        if up && psk.len() < 8 {
+            self.hs_err = Some("Пароль — не короче 8 символов".into());
+            return;
+        }
+        if let Some(m) = crate::net::hotspot_missing().filter(|_| up) {
+            self.hs_err = Some(m.into());
+            return;
+        }
+        let was = self.hs.as_ref().is_some_and(|h| h.active.is_some());
+        self.hs_start = (up && (!was || on.is_none())).then(|| (sys::now_ns(), band5));
+        self.hs_err = match crate::dbus::Bus::system().and_then(|mut b| crate::net::set_hotspot(&mut b, &ssid, &psk, band5, up)) {
+            Ok(()) => None,
+            Err(e) => Some(format!("Не получилось: {e}")),
+        };
+        self.hs_refresh();
+    }
+
     /// A key while typing in «Своё действие». True: taken.
     fn medit_key(&mut self, k: u32, mods: crate::textedit::Mods, win: &mut crate::client::Window) -> bool {
-        if !self.medit_on {
+        if self.medit_on.is_none() {
             return false;
         }
         match k {
             28 | 96 => self.medit_apply(),
             1 => {
-                self.medit_on = false;
+                self.medit_on = None;
                 self.medit_err = None;
             }
             _ => match self.medit.key(k, mods) {
@@ -998,6 +1119,7 @@ impl App {
                 })
                 .collect(),
             Ch::MLayer => st(&["Обычно", "Пока зажата кнопка G-Shift"]),
+            Ch::Band => st(&BANDS),
             Ch::MAct => {
                 let mut v: Vec<String> = MOUSE_ACTS.iter().map(|(l, _)| l.to_string()).collect();
                 let cur = self.mbind(self.mbtn, self.mlayer);
@@ -1223,6 +1345,8 @@ impl App {
         }
         let app_on = self.app_index().map_or(false, |a| self.m.wins[a].on);
         self.anims.drive(AK::Switch(Sw::AppGlass), on(app_on), SPR_SWITCH);
+        let hs_on = self.hs.as_ref().map_or(false, |h| h.active.is_some());
+        self.anims.drive(AK::Switch(Sw::Hotspot), on(hs_on), SPR_SWITCH);
         let bt_on = self.bt.as_ref().map_or(false, |b| b.state.powered);
         self.anims.drive(AK::Switch(Sw::BtPower), on(bt_on), SPR_SWITCH);
         for (sw, input) in [(Sw::OutMute, false), (Sw::InMute, true)] {
@@ -1620,7 +1744,34 @@ impl App {
                     Some(e) => format!("Не понял: {e}. Enter — применить, Esc — отмена"),
                     None => "Впишите и нажмите Enter. Сочетание: key ctrl+shift+t · команда: cmd firefox · автокликер: click left 20 (пока держишь) или click left 20 toggle (вкл/выкл) · макрос: macro ctrl+c, 50, ctrl+v (числа — паузы в мс, click left — клик) · macro-loop … — повторять, пока держишь".into(),
                 };
-                v.push(("Своё действие".into(), String::new(), desc, Ctl::Edit));
+                v.push(("Своё действие".into(), String::new(), if self.medit_on == Some(Fld::Mouse) || self.medit_err.is_none() { desc } else { "Впишите и нажмите Enter".into() }, Ctl::Edit(Fld::Mouse)));
+            }
+            Page::Net => {
+                let Some(h) = &self.hs else {
+                    v.push(("Сеть недоступна".into(), String::new(), self.hs_err.clone().unwrap_or_else(|| "Нужен NetworkManager".into()), Ctl::None));
+                    return v;
+                };
+                let band5 = &self.hs_want.2;
+                let state = match (&self.hs_err, &h.active, &h.wifi_dev) {
+                    (Some(e), ..) => e.clone(),
+                    (None, _, None) => "Нет Wi-Fi адаптера".into(),
+                    (None, Some((_, 2)), _) => format!("Включён · сеть «{}» на {} ГГц. Подключитесь к ней с телефона или шлема — интернет пойдёт через этот компьютер", h.ssid, if h.band5 { "5" } else { "2,4" }),
+                    (None, Some(_), _) => "Включается…".into(),
+                    (None, None, _) => "Этот компьютер раздаёт свой интернет по Wi-Fi: к нему подключаются телефон, шлем VR, ноутбук. Пока он раздаёт, сам к другим Wi-Fi сетям не подключается".into(),
+                };
+                v.push(("Режим модема".into(), String::new(), state, Ctl::Switch(Sw::Hotspot)));
+                let err = |f: Fld| if self.medit_on == Some(f) { self.medit_err.clone() } else { None };
+                v.push(("Имя сети".into(), String::new(), err(Fld::HsName).unwrap_or_else(|| "Так сеть видна на других устройствах. Щёлкните, впишите и нажмите Enter".into()), Ctl::Edit(Fld::HsName)));
+                v.push(("Пароль".into(), String::new(), err(Fld::HsPass).unwrap_or_else(|| "От 8 до 63 символов, WPA2".into()), Ctl::Edit(Fld::HsPass)));
+                v.push((
+                    "Диапазон".into(),
+                    String::new(),
+                    match h.channel {
+                        c if c > 0 && h.band5 == *band5 => format!("Канал {c}: подбирается сам из тех, на которых адаптеру разрешено раздавать"),
+                        _ => "Канал подбирается сам из тех, на которых адаптеру разрешено раздавать".into(),
+                    },
+                    Ctl::Choice(Ch::Band),
+                ));
             }
             Page::About => {
                 v.push((
@@ -1696,7 +1847,7 @@ impl App {
                 Ctl::Bt(others) => h += (self.bt_devs(others).len() as i32 * DEV_ROW - 6).max(0),
                 Ctl::Choice(ch) => h += self.shown(ch).len() as i32 * DEV_ROW - 6,
                 Ctl::Plane => h += PLANE_H,
-                Ctl::Edit => h += EDIT_H,
+                Ctl::Edit(_) => h += EDIT_H,
                 Ctl::MousePic => h += PIC_H,
                 _ => {}
             }
@@ -1705,7 +1856,7 @@ impl App {
                 Ctl::Switch(_) => Rect::new(card.x1() - CARD_PAD - SWITCH_W as i32, card.y + (card.h - SWITCH_H as i32) / 2, SWITCH_W as i32, SWITCH_H as i32),
                 Ctl::Slider(_) => Rect::new(card.x + CARD_PAD, card.y1() - CARD_PAD - SLIDER_H + 4, card.w - 2 * CARD_PAD, SLIDER_H),
                 Ctl::Button(..) => Rect::new(card.x1() - CARD_PAD - BTN_W, card.y + (card.h - BTN_H) / 2, BTN_W, BTN_H),
-                Ctl::Walls | Ctl::Devices(_) | Ctl::Choice(_) | Ctl::Plane | Ctl::Bt(_) | Ctl::Edit | Ctl::MousePic => Rect::from_edges(card.x + CARD_PAD, card.y + body_y + 6, card.x1() - CARD_PAD, card.y1() - CARD_PAD),
+                Ctl::Walls | Ctl::Devices(_) | Ctl::Choice(_) | Ctl::Plane | Ctl::Bt(_) | Ctl::Edit(_) | Ctl::MousePic => Rect::from_edges(card.x + CARD_PAD, card.y + body_y + 6, card.x1() - CARD_PAD, card.y1() - CARD_PAD),
                 Ctl::None => Rect::default(),
             };
             rows.push(Row { name, value, desc, ctl, card, at });
@@ -1736,6 +1887,7 @@ impl App {
             }
             Page::Sound => self.sound_refresh(),
             Page::Wallpaper => self.walls_start(),
+            Page::Net => self.hs_refresh(),
             _ => {}
         }
     }
@@ -1791,15 +1943,23 @@ impl App {
             self.mpic_press(at, x, y);
             return;
         }
-        let on_edit = l.rows.iter().any(|r| r.ctl == Ctl::Edit && r.at.contains(x, y));
-        if on_edit && !self.medit_on {
-            self.medit.set(&self.mbind(self.mbtn, self.mlayer));
+        let on_edit = l.rows.iter().find_map(|r| match r.ctl {
+            Ctl::Edit(f) if r.at.contains(x, y) => Some(f),
+            _ => None,
+        });
+        if let Some(f) = on_edit.filter(|f| self.medit_on != Some(*f)) {
+            let text = match f {
+                Fld::Mouse => self.mbind(self.mbtn, self.mlayer),
+                Fld::HsName => self.hs_want.0.clone(),
+                Fld::HsPass => self.hs_want.1.clone(),
+            };
+            self.medit.set(&text);
             let n = self.medit.len();
             self.medit.select(0, n);
-            self.medit_on = true;
+            self.medit_on = Some(f);
             self.medit_err = None;
-        } else if !on_edit {
-            self.medit_on = false;
+        } else if on_edit.is_none() {
+            self.medit_on = None;
         }
         if let Some(i) = l.nav.iter().position(|r| r.contains(x, y)) {
             self.set_page(PAGES[i].0);
@@ -1926,6 +2086,12 @@ impl App {
                         }
                         Ch::Rot => self.mon_cmd(&format!("rot {}", i * 90)),
                         Ch::WallMon => self.wall_mon = i,
+                        Ch::Band => {
+                            if self.hs_want.2 != (i == 1) {
+                                self.hs_want.2 = i == 1;
+                                self.hs_apply(None);
+                            }
+                        }
                     }
                     if matches!(ch, Ch::Launch | Ch::Close) {
                         send(&format!("anim {} {i}", if ch == Ch::Launch { "launch" } else { "close" }));
@@ -1946,6 +2112,10 @@ impl App {
                 self.m.taskbar_keep_desktop = !self.m.taskbar_keep_desktop;
                 send(&format!("taskbar-desktop {}", if self.m.taskbar_keep_desktop { "on" } else { "off" }));
                 self.refresh();
+            }
+            Ctl::Switch(Sw::Hotspot) => {
+                let on = self.hs.as_ref().map_or(false, |h| h.active.is_none());
+                self.hs_apply(Some(on));
             }
             Ctl::Switch(Sw::Anims) => {
                 self.m.anims = !self.m.anims;
@@ -2175,7 +2345,7 @@ pub fn run(args: &[String]) -> i32 {
         anims: Anims::default(),
         nav: Drop::at(PAGES.iter().position(|p| p.0 == page).unwrap_or(0) as f32),
         devs: [None, None],
-        chs: [None; 13],
+        chs: [None; 14],
         wall_mon: 0,
         place: 0,
         app_mode: false,
@@ -2184,8 +2354,13 @@ pub fn run(args: &[String]) -> i32 {
         mbtn: 0,
         mlayer: 0,
         medit: Default::default(),
-        medit_on: false,
+        medit_on: None,
         medit_err: None,
+        hs: None,
+        hs_want: (String::new(), String::new(), false),
+        hs_err: None,
+        hs_read: 0,
+        hs_start: None,
         mpic: Default::default(),
         mon: String::new(),
         pdrag: None,
@@ -2222,7 +2397,7 @@ pub fn run(args: &[String]) -> i32 {
             50
         } else if app.upd_rx.is_some() {
             200
-        } else if app.page == Page::Sound || app.page == Page::Bluetooth {
+        } else if app.page == Page::Sound || app.page == Page::Bluetooth || app.page == Page::Net {
             300
         } else {
             1000
@@ -2289,6 +2464,14 @@ pub fn run(args: &[String]) -> i32 {
         }
         if app.bt.as_mut().map_or(false, |b| b.poll()) && app.page == Page::Bluetooth {
             dirty = true;
+        }
+        // The hotspot coming up (or going down elsewhere): read again each 1.5 s on its page.
+        if app.page == Page::Net && app.medit_on.is_none() && sys::now_ns() - app.hs_read > 1_500_000_000 {
+            let before = app.hs.clone();
+            app.hs_refresh();
+            if app.hs != before {
+                dirty = true;
+            }
         }
         // Monitors change elsewhere too (Win+P, plugged in): read them again now and then.
         if app.page == Page::Displays && app.pdrag.is_none() && app.drag.is_none() && sys::now_ns() - last_state > 1_000_000_000 {
@@ -2793,18 +2976,23 @@ fn draw_page(app: &App, cv: &mut Canvas, l: &Layout) {
                     font::draw_text(cv, vclip, xf, x2, r.y + 31, &act, 12.0, act_c, r.w);
                 }
             }
-            Ctl::Edit => {
+            Ctl::Edit(f) => {
                 let r = Rect::new(row.at.x, row.at.y, row.at.w, EDIT_H - 6);
                 let p = xf.r(r);
                 let s = xf.scale as f32;
-                let border = if app.medit_on { { let [r, g, b] = accent_rgb(); Some((s * 1.5, rgba(r, g, b, 0.9))) } } else { Some((s, white(0.12))) };
-                let look = Look { fill: white(if app.medit_on { 0.10 } else { 0.06 }), shadow: None, highlight: 0.0, border };
+                let typing = app.medit_on == Some(f);
+                let border = if typing { { let [r, g, b] = accent_rgb(); Some((s * 1.5, rgba(r, g, b, 0.9))) } } else { Some((s, white(0.12))) };
+                let look = Look { fill: white(if typing { 0.10 } else { 0.06 }), shadow: None, highlight: 0.0, border };
                 draw_box(cv, vclip, FBox { x: p.x as f32, y: p.y as f32, w: p.w as f32, h: p.h as f32, r: 10.0 * s }, &look, s);
                 let base = r.y + r.h / 2 + 5;
-                if app.medit_on {
+                if typing {
                     app.medit.draw(cv, vclip, xf, r.x + 12, base, r.w - 24, 13.5, text_color(1.0), font::W::Text);
                 } else {
-                    let cur = app.mbind(app.mbtn, app.mlayer);
+                    let cur = match f {
+                        Fld::Mouse => app.mbind(app.mbtn, app.mlayer),
+                        Fld::HsName => app.hs_want.0.clone(),
+                        Fld::HsPass => app.hs_want.1.clone(),
+                    };
                     font::draw_text(cv, vclip, xf, r.x + 12, base, &cur, 13.5, text_color(0.7), r.w - 24);
                 }
             }
@@ -2865,4 +3053,15 @@ fn draw_bt(app: &App, cv: &mut Canvas, vclip: Rect, xf: Xf, at: Rect, others: bo
             font::draw_text(cv, vclip, xf, fx, r.y + 23, "Удалить", 12.5, text_color(if fhot { 0.95 } else { 0.4 }), BT_FORGET_W);
         }
     }
+}
+
+/// A hotspot's first password: 10 letters and digits (no look-alikes), from /dev/urandom.
+fn random_password() -> String {
+    const ABC: &[u8] = b"abcdefghijkmnpqrstuvwxyz23456789";
+    let mut b = [0u8; 10];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut b);
+    }
+    b.iter().map(|x| ABC[*x as usize % ABC.len()] as char).collect()
 }

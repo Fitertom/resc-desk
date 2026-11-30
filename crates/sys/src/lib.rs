@@ -142,6 +142,23 @@ pub fn uevent_socket() -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// A generic netlink socket (nl80211 and the like), blocking: requests written, answers read.
+pub fn genl_socket() -> io::Result<OwnedFd> {
+    // AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_GENERIC.
+    let fd = cvt(unsafe { ffi::socket(16, 3 | 0o2000000, 16) })?;
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    #[repr(C)]
+    struct SockaddrNl {
+        family: u16,
+        pad: u16,
+        pid: u32,
+        groups: u32,
+    }
+    let a = SockaddrNl { family: 16, pad: 0, pid: 0, groups: 0 };
+    cvt(unsafe { ffi::bind(fd.as_raw_fd(), &a as *const _ as *const c_void, 12) })?;
+    Ok(fd)
+}
+
 /// One uevent from `uevent_socket`, as KEY=VALUE pairs (ACTION, SUBSYSTEM, DEVNAME, ...).
 pub fn read_uevent(fd: BorrowedFd<'_>) -> Option<Vec<(String, String)>> {
     let mut buf = [0u8; 8192];

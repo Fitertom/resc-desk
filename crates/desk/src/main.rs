@@ -35,6 +35,7 @@ mod monitors;
 mod update;
 mod bench;
 mod net;
+mod nl80211;
 mod png;
 mod pulse;
 mod svg;
@@ -567,7 +568,38 @@ fn sound_cli(args: &[String]) -> i32 {
 }
 
 /// `resc-desk net`: what the tray's network flyout sees (NetworkManager over D-Bus).
+/// `resc-desk net hotspot [on|off [NAME PASSWORD [2.4|5]]]`: the hotspot («Режим модема»).
 fn net_cli() -> i32 {
+    let a: Vec<String> = std::env::args().skip(2).collect();
+    if a.first().map(String::as_str) == Some("hotspot") {
+        let res = dbus::Bus::system().and_then(|mut b| {
+            if let Some(on) = a.get(1).map(|v| v == "on") {
+                let h = net::hotspot(&mut b)?;
+                let ssid = a.get(2).cloned().unwrap_or(h.ssid);
+                let psk = a.get(3).cloned().unwrap_or(h.psk);
+                let band5 = a.get(4).map_or(h.band5, |v| v == "5");
+                net::set_hotspot(&mut b, &ssid, &psk, band5, on)?;
+            }
+            net::hotspot(&mut b)
+        });
+        return match res {
+            Ok(h) => {
+                println!("hotspot «{}» {} GHz channel {}, password {}, profile {:?}, active {:?}, wifi {:?}", h.ssid, if h.band5 { "5" } else { "2.4" }, h.channel, if h.psk.is_empty() { "-" } else { &h.psk }, h.profile, h.active, h.wifi_dev);
+                if let Ok(ch) = nl80211::channels() {
+                    let ok: Vec<String> = ch.iter().filter(|c| c.ap).map(|c| c.number().to_string()).collect();
+                    println!("access point allowed on channels {}", ok.join(" "));
+                }
+                if let Some(m) = net::hotspot_missing() {
+                    println!("{m}");
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("net: {e}");
+                1
+            }
+        };
+    }
     let res = dbus::Bus::system().and_then(|mut b| net::state(&mut b, true));
     match res {
         Ok(n) => {

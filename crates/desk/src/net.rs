@@ -69,6 +69,10 @@ pub fn saved(bus: &mut Bus) -> Result<Vec<(String, String)>> {
         let Some(path) = c.str() else { continue };
         let Ok(s) = bus.call(NM, path, CONN, "GetSettings", &[]) else { continue };
         let Some(wifi) = s.first().and_then(|s| s.get("802-11-wireless")) else { continue };
+        // (Our own hotspot is no network to join.)
+        if wifi.get("mode").and_then(|v| v.str()) == Some("ap") {
+            continue;
+        }
         if let Some(ssid) = wifi.get("ssid") {
             out.push((ssid_of(ssid), path.to_string()));
         }
@@ -179,4 +183,159 @@ pub fn connect(bus: &mut Bus, dev: &str, ap: &Ap, password: Option<&str>) -> Res
     }
     let settings = Val::A("{sa{sv}}".into(), groups);
     bus.call(NM, NM_PATH, NM, "AddAndActivateConnection", &[settings, Val::O(dev.into()), Val::O(ap.path.clone())]).map(|_| ())
+}
+
+// ------------------------------------------------------------------ hotspot
+
+/// The hotspot's profile in NetworkManager (its `connection.id`): kept between sessions.
+pub const HOTSPOT_ID: &str = "resc-desk hotspot";
+const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+
+/// «Режим модема»: this computer's Wi-Fi as an access point the others join (a VR headset),
+/// sharing its connection (NetworkManager's `ipv4.method shared`: DHCP and NAT).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Hotspot {
+    pub ssid: String,
+    pub psk: String,
+    /// 5 GHz (`band a`), else 2.4 GHz (`band bg`).
+    pub band5: bool,
+    /// Its profile (D-Bus path) and its uuid, if there is one yet.
+    pub profile: Option<String>,
+    pub uuid: String,
+    /// The channel it is set to.
+    pub channel: u32,
+    /// Up now: its active connection (D-Bus path), and the state (NM_ACTIVE_CONNECTION_STATE_*:
+    /// 1 activating, 2 activated).
+    pub active: Option<(String, u32)>,
+    /// There is a Wi-Fi device to make it with.
+    pub wifi_dev: Option<String>,
+}
+
+/// The hotspot's profile and whether it is up.
+pub fn hotspot(bus: &mut Bus) -> Result<Hotspot> {
+    let mut h = Hotspot { ssid: "resc-desk".into(), ..Default::default() };
+    let devs = bus.call(NM, NM_PATH, NM, "GetDevices", &[])?;
+    for d in devs.first().map(|v| v.array().to_vec()).unwrap_or_default() {
+        let Some(path) = d.str() else { continue };
+        if bus.prop(NM, path, DEV, "DeviceType")?.u32() == Some(2) {
+            h.wifi_dev = Some(path.to_string());
+            break;
+        }
+    }
+    let list = bus.call(NM, SETTINGS_PATH, SETTINGS, "ListConnections", &[])?;
+    for c in list.first().map(|v| v.array().to_vec()).unwrap_or_default() {
+        let Some(path) = c.str() else { continue };
+        let Ok(s) = bus.call(NM, path, CONN, "GetSettings", &[]) else { continue };
+        let Some(s) = s.first() else { continue };
+        if s.get("connection").and_then(|c| c.get("id")).and_then(|v| v.str()) != Some(HOTSPOT_ID) {
+            continue;
+        }
+        h.uuid = s.get("connection").and_then(|c| c.get("uuid")).and_then(|v| v.str()).unwrap_or_default().to_string();
+        if let Some(w) = s.get("802-11-wireless") {
+            if let Some(ssid) = w.get("ssid") {
+                h.ssid = ssid_of(ssid);
+            }
+            h.band5 = w.get("band").and_then(|v| v.str()) == Some("a");
+            h.channel = w.get("channel").and_then(|v| v.u32()).unwrap_or(0);
+        }
+        if let Ok(sec) = bus.call(NM, path, CONN, "GetSecrets", &[Val::S("802-11-wireless-security".into())]) {
+            if let Some(psk) = sec.first().and_then(|s| s.get("802-11-wireless-security")).and_then(|w| w.get("psk")).and_then(|v| v.str()) {
+                h.psk = psk.to_string();
+            }
+        }
+        h.profile = Some(path.to_string());
+        break;
+    }
+    if let Some(profile) = &h.profile {
+        let act = bus.prop(NM, NM_PATH, NM, "ActiveConnections")?;
+        for a in act.array() {
+            let Some(path) = a.str() else { continue };
+            if bus.prop(NM, path, ACTIVE, "Connection").ok().and_then(|v| v.str().map(str::to_string)).as_deref() == Some(profile.as_str()) {
+                let st = bus.prop(NM, path, ACTIVE, "State").ok().and_then(|v| v.u32()).unwrap_or(0);
+                h.active = Some((path.to_string(), st));
+            }
+        }
+    }
+    Ok(h)
+}
+
+fn hotspot_settings(ssid: &str, psk: &str, band5: bool, channel: u32, uuid: &str) -> Val {
+    let group = |name: &str, d: Val| Val::E(Box::new(Val::S(name.into())), Box::new(d));
+    let strs = |v: &[&str]| Val::A("s".into(), v.iter().map(|s| Val::S(s.to_string())).collect());
+    Val::A(
+        "{sa{sv}}".into(),
+        vec![
+            group("connection", {
+                let mut c = vec![("id", Val::S(HOTSPOT_ID.into())), ("type", Val::S("802-11-wireless".into())), ("autoconnect", Val::B(false))];
+                if !uuid.is_empty() {
+                    c.push(("uuid", Val::S(uuid.into())));
+                }
+                dict(c)
+            }),
+            group(
+                "802-11-wireless",
+                dict(vec![
+                    ("ssid", Val::A("y".into(), ssid.bytes().map(Val::Y).collect())),
+                    ("mode", Val::S("ap".into())),
+                    ("band", Val::S(if band5 { "a" } else { "bg" }.into())),
+                    // One the card may send on (nl80211.rs): left to NetworkManager, a
+                    // forbidden one is picked and it never comes up.
+                    ("channel", Val::U32(channel)),
+                ]),
+            ),
+            // WPA2 (AES): what every headset and phone joins.
+            group(
+                "802-11-wireless-security",
+                dict(vec![("key-mgmt", Val::S("wpa-psk".into())), ("psk", Val::S(psk.into())), ("proto", strs(&["rsn"])), ("pairwise", strs(&["ccmp"])), ("group", strs(&["ccmp"]))]),
+            ),
+            group("ipv4", dict(vec![("method", Val::S("shared".into()))])),
+            group("ipv6", dict(vec![("method", Val::S("ignore".into()))])),
+        ],
+    )
+}
+
+/// Sets the hotspot's name, password and band (its profile made or changed), and turns it on
+/// or off. Already up and changed: brought up again with the new settings.
+pub fn set_hotspot(bus: &mut Bus, ssid: &str, psk: &str, band5: bool, on: bool) -> Result<()> {
+    let h = hotspot(bus)?;
+    // A channel the card may start an access point on now (nl80211.rs), asked each time.
+    let channel = match crate::nl80211::ap_channel(band5) {
+        Some(c) => c,
+        None if band5 => return Err(std::io::Error::other("адаптер не разрешает раздачу ни на одном канале 5 ГГц — выберите 2,4 ГГц")),
+        None => 0,
+    };
+    let settings = hotspot_settings(ssid, psk, band5, channel, &h.uuid);
+    let changed = h.ssid != ssid || h.psk != psk || h.band5 != band5 || h.channel != channel;
+    let profile = match &h.profile {
+        Some(p) => {
+            if changed {
+                bus.call(NM, p, CONN, "Update", &[settings])?;
+            }
+            p.clone()
+        }
+        None => {
+            let r = bus.call(NM, SETTINGS_PATH, SETTINGS, "AddConnection", &[settings])?;
+            r.first().and_then(|v| v.str()).map(str::to_string).ok_or_else(|| std::io::Error::other("NetworkManager gave no profile"))?
+        }
+    };
+    if let Some((a, _)) = &h.active {
+        if !on || changed {
+            bus.call(NM, NM_PATH, NM, "DeactivateConnection", &[Val::O(a.clone())])?;
+        }
+        if on && !changed {
+            return Ok(());
+        }
+    }
+    if on {
+        let dev = h.wifi_dev.ok_or_else(|| std::io::Error::other("нет Wi-Fi адаптера"))?;
+        bus.call(NM, NM_PATH, NM, "ActivateConnection", &[Val::O(profile), Val::O(dev), Val::O("/".into())])?;
+    }
+    Ok(())
+}
+
+/// What NetworkManager needs to share the connection: dnsmasq (DHCP and DNS for those who
+/// join). None: there; else what to do.
+pub fn hotspot_missing() -> Option<&'static str> {
+    let found = ["/usr/bin/dnsmasq", "/usr/sbin/dnsmasq", "/bin/dnsmasq", "/sbin/dnsmasq"].iter().any(|p| std::path::Path::new(p).exists());
+    (!found).then_some("Для раздачи нужен dnsmasq (адреса для подключившихся): sudo pacman -S dnsmasq")
 }
