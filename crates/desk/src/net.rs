@@ -76,8 +76,9 @@ pub fn saved(bus: &mut Bus) -> Result<Vec<(String, String)>> {
     Ok(out)
 }
 
-/// Everything the tray shows. `with_saved`: also which networks have a profile (a call
-/// per profile: only while the flyout is open).
+/// Everything the tray shows. `with_saved`: every network around and which have a profile
+/// (calls per network and per profile: only while the flyout is open); else only the one
+/// connected to (the tray's icon).
 pub fn state(bus: &mut Bus, with_saved: bool) -> Result<Net> {
     let mut n = Net { available: true, ..Default::default() };
     n.wifi_enabled = bus.prop(NM, NM_PATH, NM, "WirelessEnabled")?.bool().unwrap_or(false);
@@ -98,10 +99,17 @@ pub fn state(bus: &mut Bus, with_saved: bool) -> Result<Net> {
     }
     let Some(dev) = n.wifi_dev.clone() else { return Ok(n) };
     let active = bus.prop(NM, &dev, WIFI, "ActiveAccessPoint")?.str().unwrap_or("/").to_string();
-    let aps = bus.call(NM, &dev, WIFI, "GetAllAccessPoints", &[])?;
+    let paths: Vec<String> = if with_saved {
+        let aps = bus.call(NM, &dev, WIFI, "GetAllAccessPoints", &[])?;
+        aps.first().map(|v| v.array().iter().filter_map(|a| a.str().map(str::to_string)).collect()).unwrap_or_default()
+    } else if active != "/" {
+        vec![active.clone()]
+    } else {
+        Vec::new()
+    };
     let saved = if with_saved { saved(bus).unwrap_or_default() } else { Vec::new() };
-    for a in aps.first().map(|v| v.array().to_vec()).unwrap_or_default() {
-        let Some(path) = a.str() else { continue };
+    for path in &paths {
+        let path = path.as_str();
         let Ok(p) = bus.props(NM, path, AP) else { continue };
         let ssid = p.get("Ssid").map(ssid_of).unwrap_or_default();
         if ssid.is_empty() {

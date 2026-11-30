@@ -164,9 +164,10 @@ fn net_poll(d: &mut Desk, force: bool) {
         }
     }
     let bus = d.tray.net_bus.as_mut().unwrap();
-    match net::state(bus, open) {
+    let full = open || d.tray.pending.is_some();
+    match net::state(bus, full) {
         Ok(mut n) => {
-            if !open {
+            if !full {
                 for a in &mut n.aps {
                     a.saved = d.tray.net.aps.iter().any(|x| x.ssid == a.ssid && x.saved);
                 }
