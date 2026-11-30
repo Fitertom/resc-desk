@@ -27,7 +27,7 @@ use crate::render::{Canvas, GpuItem, Xf};
 use crate::state::{SKey, WKey};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
 use vk::*;
 

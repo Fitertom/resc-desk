@@ -223,6 +223,8 @@ struct HwCursor {
     pitch: u32,
     map: sys::Mmap,
     img: Vec<u32>,
+    /// The next picture is drawn here (swapped with `img` when it differs).
+    next: Vec<u32>,
     at: Rect,
     on: bool,
 }
@@ -432,6 +434,8 @@ pub struct Monitor {
     last_direct: bool,
     /// Direct frames the card would not show, in a row (three: dumb buffers for good).
     direct_fails: u32,
+    /// The cursor plane refused the pointer: it is drawn into the frames from then on.
+    cursor_fails: bool,
 }
 
 /// A monitor's GPU buffers as framebuffers, their GEM handles, what each missed, and the size
@@ -761,6 +765,7 @@ impl Drm {
             direct_off: false,
             last_direct: false,
             direct_fails: 0,
+            cursor_fails: false,
             set: false,
             saved,
             shadow: vec![0xff00_0000; (w * h) as usize],
@@ -866,6 +871,7 @@ impl Drm {
             return;
         }
         self.gc_fbs();
+        self.sync_hw_cursor(d, oi, mi);
         if self.can_scan(mi) {
             if let Some((_, buf)) = crate::render::scanout_candidate(d, oi, self.cursor_max) {
                 if self.scanout(d, oi, mi, buf) {
@@ -877,7 +883,9 @@ impl Drm {
         let leaving = std::mem::take(&mut self.mons[mi].scanning);
         if leaving {
             eprintln!("drm: {}: direct scanout off", self.mons[mi].name);
-            self.cursor_off(mi);
+            if !d.outputs[oi].hw_cursor {
+                self.cursor_off(mi);
+            }
         }
         // Straight into the monitor's own buffers on the GPU, where it can.
         if self.direct_wanted(mi) && self.present_direct(d, oi, mi, leaving) {
@@ -1473,7 +1481,7 @@ impl Drm {
             eprintln!("drm: {}: direct scanout on", self.mons[mi].name);
             self.mons[mi].scanning = true;
         }
-        self.cursor_plane(d, oi, mi);
+        let _ = self.cursor_plane(d, oi, mi);
         let m = &mut self.mons[mi];
         if m.shown == Some(key) {
             // That picture is up already (only the pointer moved).
@@ -1592,54 +1600,142 @@ impl Drm {
         }
     }
 
-    /// The pointer on monitor `mi`'s cursor plane (drawn as on output `oi`).
-    fn cursor_plane(&mut self, d: &Desk, oi: usize, mi: usize) {
+    /// The pointer on monitor `mi`'s cursor plane (drawn as on output `oi`). False: the card
+    /// refused it.
+    fn cursor_plane(&mut self, d: &Desk, oi: usize, mi: usize) -> bool {
         let raw = self.fd.as_raw_fd();
         let (cw, ch) = self.cursor_max;
         if self.mons[mi].cursor.is_none() {
             let mut c = CreateDumb { width: cw as u32, height: ch as u32, bpp: 32, ..Default::default() };
             if unsafe { ioctl_ptr(raw, CREATE_DUMB, &mut c) }.is_err() {
-                return;
+                return false;
             }
             let mut mp = MapDumb { handle: c.handle, ..Default::default() };
             if unsafe { ioctl_ptr(raw, MAP_DUMB, &mut mp) }.is_err() {
-                return;
+                return false;
             }
-            let Ok(map) = sys::Mmap::map_at(self.fd.as_fd(), c.size as usize, mp.offset, true, true) else { return };
-            self.mons[mi].cursor = Some(HwCursor { handle: c.handle, pitch: c.pitch, map, img: Vec::new(), at: Rect::default(), on: false });
+            let Ok(map) = sys::Mmap::map_at(self.fd.as_fd(), c.size as usize, mp.offset, true, true) else { return false };
+            self.mons[mi].cursor = Some(HwCursor { handle: c.handle, pitch: c.pitch, map, img: Vec::new(), next: Vec::new(), at: Rect::default(), on: false });
         }
-        let mut img = vec![0u32; (cw * ch) as usize];
+        let (mw, mh) = (self.mons[mi].w, self.mons[mi].h);
+        let crtc = self.mons[mi].crtc;
+        let Some(c) = self.mons[mi].cursor.as_mut() else { return false };
+        // Drawn into the spare image, kept between calls (no allocation per move).
+        let mut img = std::mem::take(&mut c.next);
+        img.resize((cw * ch) as usize, 0);
         let at = {
             let mut cv = crate::render::Canvas { px: &mut img, w: cw, h: ch, stride: cw as usize };
             crate::render::draw_cursor_plane(d, oi, &mut cv)
         };
-        let crtc = self.mons[mi].crtc;
-        let Some(c) = self.mons[mi].cursor.as_mut() else { return };
-        if at.is_empty() {
+        if at.is_empty() || !at.overlaps(&Rect::new(0, 0, mw, mh)) {
+            c.next = img;
             if c.on {
                 let mut cmd = CursorCmd { flags: CURSOR_BO, crtc_id: crtc, ..Default::default() };
                 let _ = unsafe { ioctl_ptr(raw, CURSOR, &mut cmd) };
                 c.on = false;
             }
-            return;
+            return true;
         }
         let changed = img != c.img;
         if changed {
             for y in 0..ch as usize {
                 unsafe { std::ptr::copy_nonoverlapping(img.as_ptr().add(y * cw as usize), c.map.ptr.add(y * c.pitch as usize) as *mut u32, cw as usize) };
             }
-            c.img = img;
+            c.next = std::mem::replace(&mut c.img, img);
+        } else {
+            c.next = img;
         }
         if changed || !c.on {
             let mut cmd = CursorCmd { flags: CURSOR_BO | CURSOR_MOVE, crtc_id: crtc, x: at.x, y: at.y, width: cw as u32, height: ch as u32, handle: c.handle };
-            if unsafe { ioctl_ptr(raw, CURSOR, &mut cmd) }.is_ok() {
-                c.on = true;
-                c.at = at;
+            if unsafe { ioctl_ptr(raw, CURSOR, &mut cmd) }.is_err() {
+                c.img.clear();
+                return false;
             }
+            c.on = true;
+            c.at = at;
         } else if (at.x, at.y) != (c.at.x, c.at.y) {
             let mut cmd = CursorCmd { flags: CURSOR_MOVE, crtc_id: crtc, x: at.x, y: at.y, ..Default::default() };
-            let _ = unsafe { ioctl_ptr(raw, CURSOR, &mut cmd) };
+            if unsafe { ioctl_ptr(raw, CURSOR, &mut cmd) }.is_err() {
+                return false;
+            }
             c.at = at;
+        }
+        true
+    }
+
+    /// Whether monitor `mi` (output `oi`) shows the pointer on its cursor plane rather than in
+    /// our frames: upright, SDR (the plane is 8-bit sRGB), shown as itself and mirrored
+    /// nowhere (a mirror copies our frame), the pointer no bigger than the plane, the plane
+    /// never refused. `RESC_HWCURSOR=0`: never.
+    fn hw_cursor_wanted(&self, d: &Desk, oi: usize, mi: usize) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("RESC_HWCURSOR").is_ok_and(|v| v == "0")) || self.paused {
+            return false;
+        }
+        let m = &self.mons[mi];
+        if m.cursor_fails || m.rot != 0 || m.deep || m.role != Role::Show || self.mons.iter().any(|x| x.role == Role::Mirror(m.name.clone())) {
+            return false;
+        }
+        let o = &d.outputs[oi];
+        let cur = crate::render::Xf::new(o.x, o.y, o.scale).r(crate::render::cursor_rect(d));
+        cur.w <= self.cursor_max.0 && cur.h <= self.cursor_max.1
+    }
+
+    /// Moves the pointer between the cursor plane and our frames when it should: the frames
+    /// get it (or lose it) through damage where it is and was.
+    fn sync_hw_cursor(&mut self, d: &mut Desk, oi: usize, mi: usize) {
+        let want = self.hw_cursor_wanted(d, oi, mi);
+        let o = &mut d.outputs[oi];
+        if want == o.hw_cursor {
+            return;
+        }
+        o.hw_cursor = want;
+        let r = o.rect();
+        for x in [d.cursor_drawn, crate::render::cursor_rect(d)] {
+            let i = r.intersect(&x);
+            if !i.is_empty() {
+                d.outputs[oi].damage.add(i.inflate(1).intersect(&r));
+            }
+        }
+        if want {
+            d.outputs[oi].cursor_dirty = true;
+        } else if !self.mons[mi].scanning {
+            self.cursor_off(mi);
+        }
+    }
+
+    /// The pointer moved or changed on output `oi` (shown by monitor `mi`'s cursor plane).
+    pub fn cursor(&mut self, d: &mut Desk, oi: usize, mi: usize) {
+        if self.paused {
+            return;
+        }
+        self.sync_hw_cursor(d, oi, mi);
+        if d.outputs[oi].hw_cursor && !self.cursor_plane(d, oi, mi) {
+            eprintln!("drm: {}: the cursor plane refused the pointer; drawn into the frames", self.mons[mi].name);
+            self.mons[mi].cursor_fails = true;
+            self.sync_hw_cursor(d, oi, mi);
+        }
+    }
+
+    /// The pointer as the cursor plane shows it, blended into `px` (`w`×`h`, a frame read
+    /// back without it): what the screen looks like.
+    pub fn blend_cursor(&self, mi: usize, px: &mut [u32], w: i32, h: i32) {
+        let m = &self.mons[mi];
+        let Some(c) = m.cursor.as_ref().filter(|c| c.on && !c.img.is_empty()) else { return };
+        let (cw, ch) = self.cursor_max;
+        for y in 0..ch {
+            let fy = c.at.y + y;
+            if fy < 0 || fy >= h {
+                continue;
+            }
+            for x in 0..cw {
+                let fx = c.at.x + x;
+                if fx < 0 || fx >= w {
+                    continue;
+                }
+                let dp = &mut px[(fy * w + fx) as usize];
+                *dp = crate::render::blend(*dp, c.img[(y * cw + x) as usize]);
+            }
         }
     }
 
@@ -1699,10 +1795,22 @@ impl Drm {
         d.damage_all();
     }
 
-    pub fn pixels(&self, mi: usize) -> (Vec<u32>, i32, i32) {
+    /// The frame last drawn for monitor `mi` (output `oi`), the pointer in it as shown.
+    pub fn pixels(&self, d: &mut Desk, oi: usize, mi: usize) -> Option<(Vec<u32>, i32, i32)> {
         let m = &self.mons[mi];
         let (w, h) = m.dims();
-        (m.shadow.clone(), w, h)
+        let mut px = if m.last_direct {
+            // In the GPU's monitor buffers: the one drawn last.
+            let idx = if m.flip_pending { 1 - m.front } else { m.front };
+            let out = d.outputs[oi].id;
+            d.gpu.as_mut()?.scan_peek(out, idx, w, h).ok()?
+        } else {
+            m.shadow.clone()
+        };
+        if d.outputs[oi].hw_cursor && !crate::snip::hides_cursor(d) {
+            self.blend_cursor(mi, &mut px, w, h);
+        }
+        Some((px, w, h))
     }
 }
 

@@ -547,7 +547,7 @@ fn build_scene_m(d: &Desk, oi: usize, morphs: bool) -> Vec<Item> {
     }
     items.push(Item::new(orect, None, Elem::Overlays));
     let cr = cursor_rect(d);
-    if !cr.is_empty() {
+    if !cr.is_empty() && !o.hw_cursor {
         items.push(Item::new(cr, None, Elem::Cursor));
     }
     // A window flying into its button (or out of it) is drawn where it is now, which may be
@@ -608,6 +608,17 @@ pub fn render_scan(d: &mut Desk, oi: usize, w: i32, h: i32, damage: &Damage, idx
             crate::gpu::renderer_lost();
             None
         }
+    }
+}
+
+/// Frame callbacks for the pointer's own surfaces (its picture went to a cursor plane).
+pub fn cursor_frames_done(d: &mut Desk) {
+    let now = d.now_ms();
+    if let Some(sk) = d.seat.cursor_surface {
+        send_frame_done(d, sk, now);
+    }
+    if let Some((ik, _)) = crate::dnd::icon_rect(d) {
+        send_frame_done(d, ik, now);
     }
 }
 
@@ -1164,7 +1175,10 @@ pub fn render_offscreen(d: &mut Desk, oi: usize) -> (Vec<u32>, i32, i32) {
     let mut dmg = Damage::default();
     dmg.add(Rect::new(0, 0, w, h));
     let saved = d.cursor_drawn;
+    // The pointer in the picture even where the card shows it on its own plane.
+    let hw = std::mem::take(&mut d.outputs[oi].hw_cursor);
     render_output(d, oi, &mut cv, &dmg);
+    d.outputs[oi].hw_cursor = hw;
     d.cursor_drawn = saved;
     (px, w, h)
 }

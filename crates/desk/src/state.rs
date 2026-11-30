@@ -452,6 +452,10 @@ pub struct Output {
     pub damage: Damage,
     pub frame_pending: bool,
     pub wants_frame: bool,
+    /// The pointer is on the monitor's cursor plane (drm.rs): not in our frame, moved by the
+    /// card; `cursor_dirty`: it moved or changed since the backend last put it there.
+    pub hw_cursor: bool,
+    pub cursor_dirty: bool,
     pub last_frame_ns: u64,
     pub frames: u64,
 }

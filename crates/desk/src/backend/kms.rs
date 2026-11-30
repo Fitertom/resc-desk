@@ -142,7 +142,14 @@ impl Backend for Kms {
     fn read_pixels(&mut self, d: &mut Desk, oi: usize) -> Option<(Vec<u32>, i32, i32)> {
         let id = d.outputs.get(oi)?.id;
         let mi = self.drm.mons.iter().position(|m| m.out_id == id)?;
-        Some(self.drm.pixels(mi))
+        self.drm.pixels(d, oi, mi)
+    }
+
+    fn cursor(&mut self, d: &mut Desk, oi: usize) {
+        let id = d.outputs[oi].id;
+        if let Some(mi) = self.drm.mons.iter().position(|m| m.out_id == id) {
+            self.drm.cursor(d, oi, mi);
+        }
     }
 
     fn housekeeping(&mut self, d: &mut Desk) {

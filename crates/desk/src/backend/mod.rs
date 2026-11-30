@@ -18,6 +18,9 @@ pub trait Backend {
     /// Last presented pixels of an output (XRGB, tightly packed).
     fn read_pixels(&mut self, d: &mut Desk, oi: usize) -> Option<(Vec<u32>, i32, i32)>;
     fn flush(&mut self) {}
+    /// The pointer moved or changed on output `oi`, which shows it on a cursor plane
+    /// (`Output::hw_cursor`).
+    fn cursor(&mut self, _d: &mut Desk, _oi: usize) {}
     /// Once a second (the main loop's housekeeping timer).
     fn housekeeping(&mut self, _d: &mut Desk) {}
     fn name(&self) -> &'static str;

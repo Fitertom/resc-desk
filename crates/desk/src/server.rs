@@ -1197,8 +1197,6 @@ pub fn commit(d: &mut Desk, sk: SKey) {
         Role::Toplevel(wk) => crate::wm::toplevel_commit(d, wk, old_frame),
         Role::Popup => popup_commit(d, sk),
         Role::Cursor | Role::DndIcon => {
-            let r = d.cursor_drawn;
-            d.damage(r);
             crate::input::damage_cursor(d);
         }
         _ => {}
@@ -1420,6 +1418,7 @@ pub fn destroy_surface(d: &mut Desk, sk: SKey) {
         Role::Cursor => {
             if d.seat.cursor_surface == Some(sk) {
                 d.seat.cursor_surface = None;
+                crate::input::damage_cursor(d);
             }
         }
         _ => {}

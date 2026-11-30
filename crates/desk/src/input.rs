@@ -1236,9 +1236,20 @@ pub fn set_shape_cursor(d: &mut Desk, ck: CKey, shape: u32) {
 /// Damages where the cursor was drawn and where it will be drawn now.
 pub fn damage_cursor(d: &mut Desk) {
     let old = d.cursor_drawn;
-    d.damage(old);
     let r = crate::render::cursor_rect(d);
-    d.damage(r);
+    for o in d.outputs.iter_mut() {
+        if o.hw_cursor {
+            // On the cursor plane: moved there, no frame drawn.
+            o.cursor_dirty = true;
+            continue;
+        }
+        for x in [old, r] {
+            let i = o.rect().intersect(&x);
+            if !i.is_empty() {
+                o.damage.add(i);
+            }
+        }
+    }
 }
 
 /// A surface died: drop every reference the seat holds to it.

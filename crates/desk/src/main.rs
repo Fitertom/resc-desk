@@ -361,7 +361,7 @@ fn main() {
     let mut evs = Vec::with_capacity(64);
     let mut last_minute = clock::local_now().1;
     while d.running {
-        let needs_paint = d.outputs.iter().any(|o| !o.frame_pending && (!o.damage.is_empty() || o.wants_frame));
+        let needs_paint = d.outputs.iter().any(|o| o.cursor_dirty || (!o.frame_pending && (!o.damage.is_empty() || o.wants_frame)));
         let timeout = if needs_paint { 0 } else if d.overlay.animating { 8 } else { -1 };
         // Autoclickers and macros (mousebind.rs): woken for their next event.
         let timeout = match mousebind::wait_ms(&d) {
@@ -427,6 +427,15 @@ fn main() {
                 }
                 if d.bench.run.is_some() {
                     bench::presented(&mut d, oi, t0);
+                }
+            }
+        }
+        // The pointer on the cursor planes: moved by the card, whatever the frames do.
+        for oi in 0..d.outputs.len() {
+            if std::mem::take(&mut d.outputs[oi].cursor_dirty) {
+                be.cursor(&mut d, oi);
+                if d.outputs[oi].hw_cursor {
+                    render::cursor_frames_done(&mut d);
                 }
             }
         }

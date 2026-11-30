@@ -44,6 +44,7 @@ pub fn toggle(d: &mut Desk) {
     // Only the cursor goes now; everything else is read as it is.
     let c = crate::render::cursor_rect(d);
     d.damage(c.inflate(2));
+    crate::input::damage_cursor(d);
     for o in &mut d.outputs {
         o.wants_frame = true;
     }
@@ -150,6 +151,7 @@ pub fn process(d: &mut Desk, b: &mut dyn Backend) {
     d.snip.freezing = None;
     d.snip.on = true;
     d.damage_all();
+    crate::input::damage_cursor(d);
 }
 
 /// Cuts `r` (logical) out of the frozen screens at the sharpest of their scales and makes it

@@ -316,6 +316,8 @@ impl Desk {
             damage: Default::default(),
             frame_pending: false,
             wants_frame: true,
+            hw_cursor: false,
+            cursor_dirty: false,
             last_frame_ns: 0,
             frames: 0,
         };
