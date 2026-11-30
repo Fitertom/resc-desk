@@ -628,8 +628,13 @@ impl App {
         if h != Hit::Search && self.search_on && self.search.is_empty() {
             self.search_on = false;
         }
-        let now = sys::now_ns();
-        let double = self.last_click.1 == h && now - self.last_click.0 < 450_000_000 && b == BTN_LEFT;
+        // Timed by the presses (the compositor's ms, +1: 0 is none), not by when we got to
+        // them: a slow redraw after the first click must not make two clicks out of a double.
+        let now = match crate::client::last_press_ms() {
+            0 => (sys::now_ns() / 1_000_000) as u32 as u64 + 1,
+            t => t as u64 + 1,
+        };
+        let double = self.last_click.0 != 0 && self.last_click.1 == h && (now.wrapping_sub(self.last_click.0) as u32) < 500 && b == BTN_LEFT;
         self.last_click = if double { (0, Hit::None) } else { (now, h) };
         if b == BTN_MIDDLE {
             match h {

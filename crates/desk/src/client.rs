@@ -35,6 +35,14 @@ enum K {
     Other,
 }
 
+/// When the last button went down, the compositor's clock (ms): a double click is timed by
+/// the presses themselves, not by when the app got to them (a slow redraw between them).
+static LAST_PRESS_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn last_press_ms() -> u32 {
+    LAST_PRESS_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub enum Ev {
     /// The size changed (logical px); redraw everything.
     Resized,
@@ -373,9 +381,10 @@ impl Window {
                     self.events.push(Ev::Motion(surface_x.to_f64(), surface_y.to_f64()))
                 }
                 wl_pointer::Event::Leave { .. } => self.events.push(Ev::Leave),
-                wl_pointer::Event::Button { serial, button, state, .. } => {
+                wl_pointer::Event::Button { serial, time, button, state } => {
                     if state == 1 {
                         self.btn_serial = serial;
+                        LAST_PRESS_MS.store(time, std::sync::atomic::Ordering::Relaxed);
                     }
                     self.events.push(Ev::Button(button, state == 1))
                 }
