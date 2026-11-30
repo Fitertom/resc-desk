@@ -11,7 +11,8 @@
 //!
 //! The ball holds while the desktop loads (the wallpaper, the `--spawn` programs' windows).
 //! `RESC_BOOT=0` skips it; `ctl boot` plays it again; a click during the ball bursts it now,
-//! during the burst shows the desktop at once.
+//! during the burst shows the desktop at once. The start-up sound (chime.rs) starts with the
+//! burst.
 use crate::desk::Desk;
 use crate::geom::Rect;
 use crate::render::{blend, Canvas, Xf};
@@ -129,6 +130,7 @@ impl Boot {
         }
         self.phase = Phase::Burst;
         self.t = 0.0;
+        crate::chime::play(crate::chime::Sound::Boot);
         self.g = 0.0;
         // The prototype's click: gravity times click_gravity for ~3 frames, an impulse out from
         // the middle.
@@ -291,6 +293,7 @@ pub fn start(d: &mut Desk, wait: usize) {
     }
     d.overlay.boot = Some(Box::new(b));
     d.overlay.animating = true;
+    crate::chime::prepare();
     d.damage_all();
 }
 

@@ -2,7 +2,7 @@
 //! type _NET_WM_WINDOW_TYPE_NOTIFICATION): in the main monitor's bottom right corner over
 //! the taskbar's place, the newest lowest, each rising from under the screen's edge on a
 //! spring, in a rim of glass (gpu.rs `window_glass`). They take no focus, have no taskbar
-//! button and stay over the windows.
+//! button and stay over the windows. Each one that comes in rings the chime (chime.rs).
 use crate::anim::Spring;
 use crate::desk::Desk;
 use crate::state::WKey;
@@ -33,6 +33,9 @@ pub fn mapped(d: &mut Desk, wk: WKey) {
     let bottom = o.rect().y1();
     let mut y = Spring::new(bottom as f32 + RIM as f32, 0.36, 0.84);
     y.rest = 0.5;
+    if !d.toasts.iter().any(|t| t.wk == wk) {
+        crate::chime::play(crate::chime::Sound::Notify);
+    }
     d.toasts.retain(|t| t.wk != wk);
     d.toasts.push(Toast { wk, y });
     place(d);

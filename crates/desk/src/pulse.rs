@@ -17,6 +17,10 @@ const CH_COMMAND: u32 = 0xffff_ffff;
 
 const CMD_ERROR: u32 = 0;
 const CMD_REPLY: u32 = 2;
+const CMD_CREATE_PLAYBACK_STREAM: u32 = 3;
+const CMD_DRAIN_PLAYBACK_STREAM: u32 = 12;
+const CMD_REQUEST: u32 = 61;
+const CMD_PLAYBACK_STREAM_KILLED: u32 = 64;
 const CMD_AUTH: u32 = 8;
 const CMD_SET_CLIENT_NAME: u32 = 9;
 const CMD_GET_SERVER_INFO: u32 = 20;
@@ -96,6 +100,11 @@ impl Out {
             }
             None => self.0.push(b'N'),
         }
+        self
+    }
+    fn u8(&mut self, v: u8) -> &mut Self {
+        self.0.push(b'B');
+        self.0.push(v);
         self
     }
     fn bool(&mut self, b: bool) -> &mut Self {
@@ -525,6 +534,77 @@ impl Pulse {
         let mut a = Out::default();
         a.u32(dev.index).str(None).bool(mute);
         self.request(if source { CMD_SET_SOURCE_MUTE } else { CMD_SET_SINK_MUTE }, a).map(|_| ())
+    }
+
+    /// Plays 16-bit stereo PCM (interleaved L, R) at `rate` on the default output as an
+    /// event sound ("media.role" event: the server's event volume applies) and returns when it
+    /// has been played. Blocks: call it off the event loop.
+    pub fn play(&mut self, name: &str, pcm: &[i16], rate: u32) -> std::io::Result<()> {
+        const S16LE: u8 = 3;
+        let none = 0xffff_ffff;
+        let mut a = Out::default();
+        a.0.extend([b'a', S16LE, 2]);
+        a.0.extend(rate.to_be_bytes());
+        a.0.extend([b'm', 2, 1, 2]); // front left, front right
+        a.u32(none).str(None); // the default sink
+        a.u32(none).bool(false); // maxlength; not corked
+        a.u32(none).u32(none).u32(none); // tlength, prebuf, minreq: the server's
+        a.u32(0).cvolume(&[NORM, NORM]); // sync id; volume (not set, below)
+        for _ in 0..7 {
+            a.bool(false); // no_remap … variable_rate
+        }
+        a.bool(false).bool(false); // muted, adjust_latency
+        a.proplist(&[("media.name", name), ("media.role", "event"), ("event.id", name)]);
+        if self.ver >= 14 {
+            a.bool(false).bool(false); // volume_set, early_requests
+        }
+        if self.ver >= 15 {
+            a.bool(false).bool(false).bool(false); // muted_set, dont_inhibit_auto_suspend, fail_on_suspend
+        }
+        if self.ver >= 17 {
+            a.bool(false); // relative_volume
+        }
+        if self.ver >= 18 {
+            a.bool(false); // passthrough
+        }
+        if self.ver >= 21 {
+            a.u8(0); // no format list: the sample spec above
+        }
+        let reply = self.request(CMD_CREATE_PLAYBACK_STREAM, a)?;
+        let mut r = In { b: &reply, at: 0 };
+        let (Some(ch), Some(_), Some(mut missing)) = (r.u32(), r.u32(), r.u32()) else { return Err(err("stream reply")) };
+        let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut at = 0;
+        self.s.set_read_timeout(Some(Duration::from_secs(5)))?;
+        while at < bytes.len() {
+            while missing > 0 && at < bytes.len() {
+                let n = (missing as usize).min(bytes.len() - at).min(1 << 16);
+                let mut pkt = Vec::with_capacity(20 + n);
+                for v in [n as u32, ch, 0, 0, 0] {
+                    pkt.extend(v.to_be_bytes());
+                }
+                pkt.extend(&bytes[at..at + n]);
+                self.s.write_all(&pkt)?;
+                at += n;
+                missing -= n as u32;
+            }
+            if at >= bytes.len() {
+                break;
+            }
+            let (c, _, body) = self.packet()?;
+            let mut r = In { b: &body, at: 0 };
+            match c {
+                CMD_REQUEST if r.u32() == Some(ch) => missing = missing.saturating_add(r.u32().unwrap_or(0)),
+                CMD_PLAYBACK_STREAM_KILLED => return Err(err("stream killed")),
+                _ => {}
+            }
+        }
+        let mut a = Out::default();
+        a.u32(ch);
+        self.s.set_read_timeout(Some(Duration::from_secs(30)))?;
+        let res = self.request(CMD_DRAIN_PLAYBACK_STREAM, a).map(|_| ());
+        self.s.set_read_timeout(Some(Duration::from_millis(800)))?;
+        res
     }
 
     pub fn set_default(&mut self, name: &str, source: bool) -> std::io::Result<()> {

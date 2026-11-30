@@ -132,6 +132,8 @@ enum Sw {
     /// The taskbar on every monitor.
     TbAll,
     TbAuto,
+    /// The system's sounds (chime.rs).
+    Sounds,
     TbDesk,
     /// The Bluetooth adapter's power.
     BtPower,
@@ -298,6 +300,7 @@ struct Model {
     /// The live wallpaper: on, over the picture.
     live: bool,
     live_pic: bool,
+    sounds: bool,
     error: Option<String>,
 }
 
@@ -365,6 +368,7 @@ fn fetch() -> Model {
                 m.live = v != "off";
                 m.live_pic = v == "picture";
             }
+            "sounds" => m.sounds = v != "off",
             "mon" if n.len() >= 12 => m.mons.push(Mon {
                 name: n[0].to_string(),
                 on: n[1] == "1",
@@ -1090,7 +1094,7 @@ impl App {
         self.anims.drive(AK::Switch(Sw::Frost), on(self.m.frosted), SPR_SWITCH);
         self.anims.drive(AK::Switch(Sw::Glue), on(self.m.glue), SPR_SWITCH);
         let mon = self.sel_mon().cloned().unwrap_or_default();
-        for (sw, v) in [(Sw::Primary, mon.primary), (Sw::MonOn, mon.on), (Sw::Vrr, mon.vrr), (Sw::Hdr, mon.hdr), (Sw::TbAll, self.m.taskbar_all), (Sw::TbAuto, self.m.taskbar_autohide), (Sw::TbDesk, self.m.taskbar_keep_desktop), (Sw::Live, self.m.live), (Sw::LivePic, self.m.live_pic)] {
+        for (sw, v) in [(Sw::Primary, mon.primary), (Sw::MonOn, mon.on), (Sw::Vrr, mon.vrr), (Sw::Hdr, mon.hdr), (Sw::TbAll, self.m.taskbar_all), (Sw::TbAuto, self.m.taskbar_autohide), (Sw::TbDesk, self.m.taskbar_keep_desktop), (Sw::Live, self.m.live), (Sw::LivePic, self.m.live_pic), (Sw::Sounds, self.m.sounds)] {
             self.anims.drive(AK::Switch(sw), on(v), SPR_SWITCH);
         }
         let bt_on = self.bt.as_ref().map_or(false, |b| b.state.powered);
@@ -1402,6 +1406,12 @@ impl App {
                 ));
                 v.push(("Без звука".into(), String::new(), String::new(), Ctl::Switch(Sw::OutMute)));
                 v.push(("Устройство вывода".into(), String::new(), String::new(), Ctl::Devices(false)));
+                v.push((
+                    "Звуки системы".into(),
+                    String::new(),
+                    "Звук включения под взрыв заставки и короткий стеклянный звон, когда приходит уведомление".into(),
+                    Ctl::Switch(Sw::Sounds),
+                ));
                 if !self.audio.sources.is_empty() {
                     let inp = self.sound_dev(true);
                     v.push((
@@ -1735,6 +1745,14 @@ impl App {
             Ctl::Switch(Sw::TbDesk) => {
                 self.m.taskbar_keep_desktop = !self.m.taskbar_keep_desktop;
                 send(&format!("taskbar-desktop {}", if self.m.taskbar_keep_desktop { "on" } else { "off" }));
+                self.refresh();
+            }
+            Ctl::Switch(Sw::Sounds) => {
+                self.m.sounds = !self.m.sounds;
+                send(&format!("sounds {}", if self.m.sounds { "on" } else { "off" }));
+                if self.m.sounds {
+                    crate::chime::play(crate::chime::Sound::Notify);
+                }
                 self.refresh();
             }
             Ctl::Switch(Sw::TbAuto) => {

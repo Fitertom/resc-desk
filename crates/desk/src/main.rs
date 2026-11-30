@@ -11,6 +11,7 @@ mod apps;
 mod backend;
 mod bt;
 mod cal;
+mod chime;
 mod clipboard;
 mod client;
 mod clock;
@@ -332,8 +333,11 @@ fn main() {
 
     xwm::init(&mut d);
     tray::init(&mut d);
+    chime::set_enabled(d.display_cfg.sounds);
     if std::env::var("RESC_BOOT").map_or(true, |v| v != "0") {
         boot::start(&mut d, spawn.len());
+    } else {
+        chime::play(chime::Sound::Boot);
     }
     let x = d.xwm.as_ref().map(|x| format!(", X programs on DISPLAY=:{}", x.display)).unwrap_or_default();
     println!("resc-desk running on WAYLAND_DISPLAY={socket_name} ({} backend){x}, control: {ctl_path}", be.name());
@@ -485,9 +489,34 @@ fn housekeeping(d: &mut Desk, last_minute: &mut u32) {
     }
 }
 
-/// `resc-desk sound [volume N | mute | unmute | default NAME]`: the PulseAudio client from the
+/// `resc-desk sound [volume N | mute | unmute | default NAME | play boot|notify | wav boot|notify FILE]`: the PulseAudio client from the
 /// command line (prints the outputs and inputs).
 fn sound_cli(args: &[String]) -> i32 {
+    match (args.first().map(String::as_str), args.get(1).and_then(|s| chime::Sound::parse(s)), args.get(2)) {
+        (Some("play"), Some(s), _) => {
+            return match chime::play_now(s) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("sound: {e}");
+                    1
+                }
+            };
+        }
+        (Some("wav"), Some(s), Some(f)) => {
+            return match std::fs::write(f, chime::wav(s)) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("sound: {f}: {e}");
+                    1
+                }
+            };
+        }
+        (Some("play" | "wav"), _, _) => {
+            eprintln!("sound play boot|notify | sound wav boot|notify FILE");
+            return 2;
+        }
+        _ => {}
+    }
     let mut p = match pulse::Pulse::connect("resc-desk sound") {
         Ok(p) => p,
         Err(e) => {

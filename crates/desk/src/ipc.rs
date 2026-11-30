@@ -429,6 +429,16 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
             d.damage_all();
             crate::layout::save_config(d).map_err(|e| e.to_string())?;
         }
+        // sounds on|off: the start-up sound and the notification chime (chime.rs)
+        "sounds" => {
+            d.display_cfg.sounds = match arg(0)? {
+                "on" => true,
+                "off" => false,
+                _ => return Err("sounds on|off".into()),
+            };
+            crate::chime::set_enabled(d.display_cfg.sounds);
+            crate::layout::save_config(d).map_err(|e| e.to_string())?;
+        }
         // taskbar-desktop on|off: with autohide, it stays out on an empty desktop
         "taskbar-desktop" => {
             d.display_cfg.taskbar_keep_desktop = match arg(0)? {
@@ -539,6 +549,7 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
             out.push_str(&format!("taskbar_keep_desktop {}\n", if d.display_cfg.taskbar_keep_desktop { "on" } else { "off" }));
             out.push_str(match &d.live { Some(l) if l.on_picture => "livewall picture\n", Some(_) => "livewall on\n", None => "livewall off\n" });
             out.push_str(&crate::mousebind::state(d));
+            out.push_str(&format!("sounds {}\n", if d.display_cfg.sounds { "on" } else { "off" }));
             for m in b.monitors(d) {
                 out.push_str(&format!(
                     "mon {} {} {} {} {} {} {} {} {} {} {} {}\n",
