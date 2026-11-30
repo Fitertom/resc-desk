@@ -15,6 +15,7 @@ c $L/ui.frag ui.frag
 c resc/layer.frag layer.frag
 c resc/blur.frag blur.frag
 c resc/shadow.frag shadow.frag
+c resc/front.frag front.frag
 c resc/surface.vert surface.vert
 c resc/surface.frag surface.frag
 c resc/drop.vert drop.vert

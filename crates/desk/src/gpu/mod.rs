@@ -35,6 +35,7 @@ const SPV_FULLSCREEN: &[u8] = include_bytes!("../../../../shaders/spv/fullscreen
 const SPV_LAYER: &[u8] = include_bytes!("../../../../shaders/spv/layer.frag.spv");
 const SPV_GLASS_VERT: &[u8] = include_bytes!("../../../../shaders/spv/glass.vert.spv");
 const SPV_SHADOW: &[u8] = include_bytes!("../../../../shaders/spv/shadow.frag.spv");
+const SPV_FRONT: &[u8] = include_bytes!("../../../../shaders/spv/front.frag.spv");
 const SPV_UI_VERT: &[u8] = include_bytes!("../../../../shaders/spv/ui.vert.spv");
 const SPV_UI_FRAG: &[u8] = include_bytes!("../../../../shaders/spv/ui.frag.spv");
 const SPV_GLASS_FRAG: &[u8] = include_bytes!("../../../../shaders/spv/glass.frag.spv");
@@ -271,6 +272,8 @@ pub struct Gpu {
     p_copy: H,
     p_over: H,
     p_shadow: H,
+    /// A surfacing window's front (front.frag over the backdrop, surfacing.rs).
+    p_front: H,
     p_glass: H,
     p_tex: H,
     /// blur.frag: one direction of the frost's gaussian.
@@ -377,6 +380,12 @@ pub struct GlassOp {
     pub hit: bool,
     /// Shown only inside it (physical; a client's panel, resc_glass_v1).
     pub clip: Option<Rect>,
+    /// Only the panels' soft shadow of its shape, this strong (0..1; a surfacing window's,
+    /// surfacing.rs): no glass, nothing captured.
+    pub shadow_only: Option<f32>,
+    /// A surfacing window's front instead of glass (front.frag; physical px): the band's
+    /// width and bend, the ripple's width and bend, the glass's strength; `clip`: its frame.
+    pub front: Option<[f32; 5]>,
 }
 
 /// 0xAARRGGBB straight alpha, its alpha × `k` → premultiplied rgba.
@@ -807,6 +816,7 @@ impl Gpu {
             p_copy: 0,
             p_over: 0,
             p_shadow: 0,
+            p_front: 0,
             p_glass: 0,
             p_blur: 0,
             p_tex: 0,
@@ -892,6 +902,7 @@ impl Gpu {
         let m_layer = module(SPV_LAYER)?;
         let m_gvert = module(SPV_GLASS_VERT)?;
         let m_shadow = module(SPV_SHADOW)?;
+        let m_front = module(SPV_FRONT)?;
         let m_uivert = module(SPV_UI_VERT)?;
         let m_uifrag = module(SPV_UI_FRAG)?;
         let m_svert = module(SPV_SURF_VERT)?;
@@ -907,6 +918,7 @@ impl Gpu {
         self.p_copy = self.pipeline(m_full, m_layer, false, false, TOPOLOGY_TRIANGLE_LIST)?;
         self.p_over = self.pipeline(m_full, m_layer, true, false, TOPOLOGY_TRIANGLE_LIST)?;
         self.p_shadow = self.pipeline(m_gvert, m_shadow, true, false, TOPOLOGY_TRIANGLE_STRIP)?;
+        self.p_front = self.pipeline(m_gvert, m_front, true, false, TOPOLOGY_TRIANGLE_STRIP)?;
         self.p_glass = self.pipeline(m_uivert, m_uifrag, true, true, TOPOLOGY_TRIANGLE_STRIP)?;
         self.p_tex = self.pipeline(m_svert, m_sfrag, true, false, TOPOLOGY_TRIANGLE_STRIP)?;
         self.p_lens = self.pipeline(m_gvert, m_gfrag, true, false, TOPOLOGY_TRIANGLE_STRIP)?;
@@ -919,7 +931,7 @@ impl Gpu {
         self.p_lw_sub = self.pipeline_fmt(m_full, m_lw_solid, Some(BLEND_OP_REVERSE_SUBTRACT), Vin::None, TOPOLOGY_TRIANGLE_LIST, tf)?;
         self.p_lw_tint = self.pipeline_fmt(m_full, m_lw_tint, Some(0), Vin::None, TOPOLOGY_TRIANGLE_LIST, tf)?;
         self.p_lw_seg = self.pipeline_fmt(m_lw_sv, m_lw_sf, Some(0), Vin::Seg, TOPOLOGY_TRIANGLE_STRIP, tf)?;
-        for m in [m_full, m_layer, m_gvert, m_shadow, m_uivert, m_uifrag, m_svert, m_sfrag, m_gfrag, m_blur, m_dvert, m_dfrag, m_lw_solid, m_lw_tint, m_lw_sv, m_lw_sf] {
+        for m in [m_full, m_layer, m_gvert, m_shadow, m_front, m_uivert, m_uifrag, m_svert, m_sfrag, m_gfrag, m_blur, m_dvert, m_dfrag, m_lw_solid, m_lw_tint, m_lw_sv, m_lw_sf] {
             (self.f.vkDestroyShaderModule)(dev, m, null);
         }
         Ok(())
@@ -1711,12 +1723,12 @@ impl Gpu {
         // Glass the damage widens to (and what of it a window's opaque content covers).
         let mut zones: Vec<(Rect, [Rect; 2])> = Vec::new();
         // A window surfacing (surfacing.rs): its picture again from here, inside its front.
-        let mut front: Option<(WKey, Rect, i32, f32)> = None;
+        let mut front: Option<crate::surfacing::Front> = None;
         for it in items {
             let win = match it {
                 GpuItem::Frame(wk) => Some(wk),
                 GpuItem::Surface(_, _, _, w) => w,
-                GpuItem::Front(wk, ..) => Some(wk),
+                GpuItem::Front(f) => Some(f.wk),
             };
             let pose = win.and_then(pose_of);
             if let (Some(wk), Some(p)) = (win, pose.as_ref()) {
@@ -1729,17 +1741,26 @@ impl Gpu {
                 }
             }
             match it {
-                GpuItem::Front(wk, r, rad, band) => front = Some((wk, r, rad, band)),
-                GpuItem::Frame(wk) if front.is_some_and(|f| f.0 == wk) => {
+                GpuItem::Front(f) => {
+                    front = Some(f);
+                    let s = xf.scale as f32;
+                    // Its shadow on what it rises over, growing as it comes up.
+                    if f.shadow > 0.01 {
+                        let op = GlassOp { rect: xf.r(f.rect), radii: [f.radius as f32 * s; 4], before: draws.len(), shadow_only: Some(f.shadow), ..Default::default() };
+                        zones.push((op.rect.inflate(m_px), op.cover));
+                        win_ops.push(op);
+                    }
+                }
+                GpuItem::Frame(wk) if front.is_some_and(|f| f.wk == wk) => {
                     // The surfacing window's frame again, its glass and picture inside its front.
                     let f = front.unwrap();
                     if let Some(mut op) = window_glass(d, wk, xf, draws.len()) {
-                        op.clip = Some(xf.r(f.1));
+                        op.clip = Some(xf.r(f.rect));
                         zones.push((op.rect, op.cover));
                         win_ops.push(op);
                     }
                     if let Some((set, at)) = unsafe { self.sync_frame(d, k, wk, xf, &mut ups)? } {
-                        draws.push(Draw::Tex { set, dst: at, uv: [0.0, 0.0, 1.0, 1.0], round: round_pc(xf, Some((f.1, f.2))), alpha: 1.0 });
+                        draws.push(Draw::Tex { set, dst: at, uv: [0.0, 0.0, 1.0, 1.0], round: round_pc(xf, Some((f.rect, f.radius))), alpha: 1.0 });
                         gens.push(self.outs[k].frames.get(&wk).map_or(0, |f| f.key));
                     }
                 }
@@ -1857,13 +1878,21 @@ impl Gpu {
                 }
             }
         }
-        // The surfacing front's band of clear glass: what of the window is there bends toward
-        // the front (it narrows to nothing as the front reaches the window's edges).
-        if let Some((wk, r, rad, band)) = front.filter(|f| f.3 > 0.5) {
+        // The surfacing front (front.frag): inside, the window's picture bends toward it under
+        // a veil and a highlight; ahead, what still covers the window ripples. Both narrow to
+        // nothing as the front reaches the window's edges.
+        if let Some(f) = front.filter(|f| f.band > 0.5 || f.ripple > 0.5) {
             let s = xf.scale as f32;
-            let frame = crate::wm::frame_rect(d, wk).map(|f| xf.r(f));
-            let op = GlassOp { rect: xf.r(r), radii: [rad as f32 * s; 4], layer: 0, before: draws.len(), tint: [0.0; 4], bezel: band * s, panel: false, cover: [Rect::default(); 2], drop: None, sigma: 0.0, clip: frame, ..Default::default() };
-            zones.push((op.rect, op.cover));
+            let frame = crate::wm::frame_rect(d, f.wk).map(|r| xf.r(r));
+            let op = GlassOp {
+                rect: xf.r(f.rect),
+                radii: [f.radius as f32 * s; 4],
+                before: draws.len(),
+                clip: frame,
+                front: Some([f.band * s, f.bend * s, f.ripple * s, f.ripple_bend * s, f.glass]),
+                ..Default::default()
+            };
+            zones.push((op.rect.inflate((f.ripple * s).ceil() as i32 + 2), op.cover));
             win_ops.push(op);
         }
         // Closed windows going away (life.rs): a drop each, over the windows, with the last
@@ -2564,6 +2593,23 @@ impl Gpu {
             (f.vkCmdDraw)(cmd, 4, 1, 0, 0);
             return;
         }
+        if let Some(fr) = op.front {
+            pc[7..12].copy_from_slice(&fr);
+            let c = op.clip.unwrap_or(Rect::new(0, 0, out.w, out.h));
+            pc[20..24].copy_from_slice(&[c.x as f32, c.y as f32, c.x1() as f32, c.y1() as f32]);
+            (f.vkCmdBindPipeline)(cmd, BIND_GRAPHICS, self.p_front);
+            (f.vkCmdBindDescriptorSets)(cmd, BIND_GRAPHICS, self.layout, 0, 1, &out.bd_set, 0, std::ptr::null());
+            (f.vkCmdPushConstants)(cmd, self.layout, SHADER_VERTEX | SHADER_FRAGMENT, 0, PC_SIZE, pc.as_ptr() as P);
+            (f.vkCmdDraw)(cmd, 4, 1, 0, 0);
+            return;
+        }
+        if let Some(k) = op.shadow_only {
+            pc[13] = crate::glass::SHADOW * k;
+            (f.vkCmdBindPipeline)(cmd, BIND_GRAPHICS, self.p_shadow);
+            (f.vkCmdPushConstants)(cmd, self.layout, SHADER_VERTEX | SHADER_FRAGMENT, 0, PC_SIZE, pc.as_ptr() as P);
+            (f.vkCmdDraw)(cmd, 4, 1, 0, 0);
+            return;
+        }
         if op.panel {
             (f.vkCmdBindPipeline)(cmd, BIND_GRAPHICS, self.p_shadow);
             (f.vkCmdPushConstants)(cmd, self.layout, SHADER_VERTEX | SHADER_FRAGMENT, 0, PC_SIZE, pc.as_ptr() as P);
@@ -2687,8 +2733,9 @@ impl Gpu {
                 }
                 self.draw_windows(k, &draws[start..op.before], *w);
                 start = op.before;
-                // Its kept frost is of what is under it now: drawn from it as it is.
-                if op.hit {
+                // Its kept frost is of what is under it now: drawn from it as it is. (A shadow
+                // alone takes nothing from under it.)
+                if op.hit || op.shadow_only.is_some() {
                     KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     (f.vkCmdEndRendering)(cmd);
@@ -2776,7 +2823,7 @@ impl Drop for Gpu {
             for (b, _) in std::mem::take(&mut self.arena) {
                 self.free_buffer(&b);
             }
-            for p in [self.p_copy, self.p_over, self.p_shadow, self.p_glass, self.p_tex, self.p_lens, self.p_blur, self.p_drop, self.p_lw_fade, self.p_lw_sub, self.p_lw_tint, self.p_lw_seg] {
+            for p in [self.p_copy, self.p_over, self.p_shadow, self.p_front, self.p_glass, self.p_tex, self.p_lens, self.p_blur, self.p_drop, self.p_lw_fade, self.p_lw_sub, self.p_lw_tint, self.p_lw_seg] {
                 (self.f.vkDestroyPipeline)(self.dev, p, null);
             }
             for s in [self.s_near, self.s_mip, self.s_lin] {

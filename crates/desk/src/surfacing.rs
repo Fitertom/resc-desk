@@ -76,9 +76,36 @@ pub fn order(d: &Desk, v: &mut [WKey]) {
     }
 }
 
-/// The front (logical): the window's frame scaled about its middle, inside the frame, its
-/// corners; and the glass band's width there (logical px, 0: none).
-pub fn front(d: &Desk) -> Option<(WKey, Rect, i32, f32)> {
+/// Where the surfacing is now (logical): the window, its front (its frame scaled about its
+/// middle, inside the frame) and the front's corners; the glass band along the front, the
+/// ripple ahead of it over what still covers the window (widths, px; 0: none), and how much
+/// of its shadow it casts (0..1).
+#[derive(Clone, Copy, Debug)]
+pub struct Front {
+    pub wk: WKey,
+    pub rect: Rect,
+    pub radius: i32,
+    pub band: f32,
+    pub ripple: f32,
+    pub shadow: f32,
+    /// The band's bend and the ripple's (px), and the glass's strength (0..1).
+    pub bend: f32,
+    pub ripple_bend: f32,
+    pub glass: f32,
+}
+
+/// The prototype's bends: 40 px at the front, 16 px in the ripple.
+const BEND: f32 = 40.0;
+const RIPPLE_BEND: f32 = 16.0;
+
+/// The ripple's band ahead of the front, px (the prototype's: 16 px of bend).
+const RIPPLE: f32 = 36.0;
+
+fn shadow_in(e: f32) -> f32 {
+    crate::winanim::bez([0.3, 0.0, 0.3, 1.0], (e / 0.8).min(1.0))
+}
+
+pub fn front(d: &Desk) -> Option<Front> {
     let (wk, e) = now(d)?;
     let f = crate::wm::frame_rect(d, wk)?;
     let rad = crate::shell::window_radius(d, wk).max(1);
@@ -92,7 +119,9 @@ pub fn front(d: &Desk) -> Option<(WKey, Rect, i32, f32)> {
     let gap = ((1.0 - k) * side / 2.0).max(0.0);
     let band = RIM.min(gap) * glass_in(e);
     let rr = rad.min(r.w.min(r.h) / 2).max(1);
-    Some((wk, r, rr, band))
+    let ripple = RIPPLE.min(gap) * glass_in(e);
+    let g = glass_in(e);
+    Some(Front { wk, rect: r, radius: rr, band, ripple, shadow: shadow_in(e), bend: BEND * g, ripple_bend: RIPPLE_BEND * g, glass: g })
 }
 
 /// Advances it by `dt` seconds; true while it moves.

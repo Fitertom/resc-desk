@@ -801,7 +801,7 @@ pub enum GpuItem {
     Surface(SKey, Rect, Option<(Rect, i32)>, Option<WKey>),
     /// A window surfacing (surfacing.rs): what follows is its picture again, on top, clipped
     /// to its front (logical rect, radius), and the front's glass band (logical px).
-    Front(WKey, Rect, i32, f32),
+    Front(crate::surfacing::Front),
 }
 
 /// The windows part of the scene for the GPU: frames and surfaces, bottom to top.
@@ -821,11 +821,12 @@ pub fn gpu_items(d: &Desk, oi: usize) -> Vec<GpuItem> {
         }
     }
     // A window surfacing: its picture again over everything, inside its front.
-    if let Some((wk, front, rad, band)) = crate::surfacing::front(d) {
+    if let Some(fr) = crate::surfacing::front(d) {
+        let (wk, front, rad) = (fr.wk, fr.rect, fr.radius);
         let orect = d.outputs[oi].rect();
         if let (Some(w), Some(frame)) = (d.windows.get(wk), wm::frame_rect(d, wk)) {
             if front.overlaps(&orect) {
-                v.push(GpuItem::Front(wk, front, rad, band));
+                v.push(GpuItem::Front(fr));
                 if w.ssd || shell::dressed(w) {
                     v.push(GpuItem::Frame(wk));
                 }

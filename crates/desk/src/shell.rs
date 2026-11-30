@@ -195,11 +195,8 @@ pub fn draw_deco(d: &Desk, wk: WKey, xf: Xf, cv: &mut Canvas, clip: Rect, glass:
     let pf = xf.r(f);
     let prad = xf.len(window_radius(d, wk));
     if glass {
-        // The GPU draws Liquify glass under the frame; a light veil keeps the inactive
-        // window a step back.
-        if !active {
-            cv.rrect(clip, pf, prad, argb(40, 10, 10, 14));
-        }
+        // The GPU draws Liquify glass under the frame. (No veil on an inactive one: it tinted
+        // a see-through program's whole window each time the focus came and went.)
     } else {
         cv.rrect(clip, pf, prad, if active { col::TITLE_ACTIVE } else { col::TITLE_INACTIVE });
     }
