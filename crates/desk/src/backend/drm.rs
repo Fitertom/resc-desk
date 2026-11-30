@@ -910,6 +910,24 @@ impl Drm {
         if self.direct_wanted(mi) && self.present_direct(d, oi, mi, leaving) {
             return;
         }
+        // The dumb buffers go while the GPU's own are shown: made again when needed.
+        if self.mons[mi].bufs.is_empty() {
+            let (w, h, deep) = (self.mons[mi].w, self.mons[mi].h, self.mons[mi].deep);
+            match (self.dumb(w, h, deep), self.dumb(w, h, deep)) {
+                (Ok(mut a), Ok(mut b)) => {
+                    a.missed.add(ALL);
+                    b.missed.add(ALL);
+                    self.mons[mi].bufs = vec![a, b];
+                }
+                (a, b) => {
+                    eprintln!("drm: {}: no dumb buffers", self.mons[mi].name);
+                    for x in [a, b].into_iter().flatten() {
+                        self.free_buf(x);
+                    }
+                    return;
+                }
+            }
+        }
         let mut dmg = super::take_damage(d, oi);
         let m = &mut self.mons[mi];
         let (ow, oh) = m.dims();
@@ -1441,6 +1459,7 @@ impl Drm {
                 return;
             }
             let mut at = 0usize;
+            let mut spare: Vec<DumbBuf> = Vec::new();
             while at + 8 <= n as usize {
                 let ty = u32::from_ne_bytes(buf[at..at + 4].try_into().unwrap());
                 let len = u32::from_ne_bytes(buf[at + 4..at + 8].try_into().unwrap()) as usize;
@@ -1469,6 +1488,12 @@ impl Drm {
                             m.front = 1 - m.front;
                         }
                         m.shown = came;
+                        // The GPU's own buffer is up: the dumb ones (and the frame in memory)
+                        // are not needed while it lasts.
+                        if m.last_direct && came.is_none() && !m.bufs.is_empty() {
+                            spare.extend(std::mem::take(&mut m.bufs));
+                            m.shadow = Vec::new();
+                        }
                         if m.out_id != 0 {
                             if let Some(oi) = d.output_index(m.out_id) {
                                 d.outputs[oi].frame_pending = false;
@@ -1482,6 +1507,9 @@ impl Drm {
                     }
                 }
                 at += len;
+            }
+            for b in spare {
+                self.free_buf(b);
             }
             self.release_off_screen(d);
         }
@@ -1864,6 +1892,9 @@ impl Drm {
             let out = d.outputs[oi].id;
             d.gpu.as_mut()?.scan_peek(out, idx, w, h).ok()?
         } else {
+            if m.shadow.len() != (w * h) as usize {
+                return None;
+            }
             m.shadow.clone()
         };
         if d.outputs[oi].hw_cursor && !crate::snip::hides_cursor(d) {

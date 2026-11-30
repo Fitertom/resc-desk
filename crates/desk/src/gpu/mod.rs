@@ -142,7 +142,9 @@ struct Out {
     /// into [0], vertical into [1]; ui.frag reads [1]), one per level a sigma may need
     /// (each glass place blurs its own amount): `blurs[l]`, l ≥ 1.
     blurs: Vec<Option<Blur>>,
-    readback: Buffer,
+    /// The frame read back for the CPU (dumb buffers, screenshots): made when first needed
+    /// (a monitor showing the GPU's own buffers never needs it).
+    readback: Option<Buffer>,
     inst: Buffer,
     /// Not drawn yet: every image starts UNDEFINED and the whole output is damaged.
     fresh: bool,
@@ -303,6 +305,9 @@ pub struct Gpu {
     scans: HashMap<u32, Vec<Scan>>,
     /// Upload buffers for this frame's texture data, each with how much of it is taken.
     arena: Vec<(Buffer, u64)>,
+    /// Frames in a row that needed no more than one small arena buffer (the big ones, made
+    /// for a peak, go after a while).
+    arena_idle: u32,
     family: u32,
     /// dma-buf import: the entry points, the GPU's /dev/dri node, what can be imported.
     dma: Option<DmaFns>,
@@ -875,6 +880,7 @@ impl Gpu {
             last_dma: HashMap::new(),
             scans: HashMap::new(),
             arena: Vec::new(),
+            arena_idle: 0,
             family,
             dma_formats: if dma.is_some() { dma_formats } else { Vec::new() },
             dma,
@@ -1233,7 +1239,9 @@ impl Gpu {
         }
         self.free_image(&o.target);
         self.free_image(&o.backdrop);
-        self.free_buffer(&o.readback);
+        if let Some(b) = &o.readback {
+            self.free_buffer(b);
+        }
         self.free_buffer(&o.inst);
         if let Some((img, set, _)) = &o.trail {
             (self.f.vkFreeDescriptorSets)(self.dev, self.dpool, 1, set);
@@ -1706,7 +1714,6 @@ impl Gpu {
             ];
             blurs.push(Some(Blur { level: l, w: bw, h: bh, imgs: [a, b], src_view, sets }));
         }
-        let readback = self.buffer(px, usage::TRANSFER_DST)?;
         let inst = self.buffer(INST_SIZE * MAX_GLASS, usage::VERTEX_BUFFER)?;
         let wall = self.tex(w, h, true, true)?;
         let mut it = layers.into_iter();
@@ -1724,7 +1731,7 @@ impl Gpu {
             levels,
             bd_set,
             blurs,
-            readback,
+            readback: None,
             inst,
             fresh: true,
             gcache: HashMap::new(),
@@ -1843,6 +1850,16 @@ impl Gpu {
         }
     }
 
+    /// Output `k`'s readback buffer, made now if it has none.
+    unsafe fn readback(&mut self, k: usize) -> R<(H, *mut u8)> {
+        if self.outs[k].readback.is_none() {
+            let px = (self.outs[k].w as u64) * (self.outs[k].h as u64) * 4;
+            self.outs[k].readback = Some(self.buffer(px, usage::TRANSFER_DST)?);
+        }
+        let b = self.outs[k].readback.as_ref().unwrap();
+        Ok((b.buf, b.ptr))
+    }
+
     /// Copies `rects` of output `k`'s last frame (its target, between frames a transfer
     /// source) into monitor buffer `img`, nothing drawn.
     unsafe fn scan_copy(&mut self, k: usize, img: H, init: bool, rects: &[Rect]) -> R<()> {
@@ -1874,13 +1891,14 @@ impl Gpu {
         let img = self.scans.get(&out_id).and_then(|v| v.get(idx)).filter(|sc| sc.init).map(|sc| sc.img.img).ok_or("no drawn monitor buffer")?;
         let k = self.outs.iter().position(|o| o.id == out_id).ok_or("no such output")?;
         unsafe {
+            let (rb, rb_ptr) = self.readback(k)?;
             let (f, cmd) = (&self.f, self.cmd);
             (f.vkResetCommandBuffer)(cmd, 0);
             let bi = CommandBufferBeginInfo { s_type: st::COMMAND_BUFFER_BEGIN_INFO, p_next: std::ptr::null(), flags: ONE_TIME_SUBMIT, inheritance: std::ptr::null() };
             check((f.vkBeginCommandBuffer)(cmd, &bi), "vkBeginCommandBuffer")?;
             self.qbarrier(img, (stage::TOP, access::NONE, layout::GENERAL, QUEUE_FAMILY_FOREIGN), (stage::TRANSFER, access::TRANSFER_READ, layout::TRANSFER_SRC, self.family));
             let c = BufferImageCopy { buffer_offset: 0, row_length: w as u32, image_height: h as u32, sub: SubresourceLayers::color(0), offset: [0, 0, 0], extent: [w as u32, h as u32, 1] };
-            (f.vkCmdCopyImageToBuffer)(cmd, img, layout::TRANSFER_SRC, self.outs[k].readback.buf, 1, &c);
+            (f.vkCmdCopyImageToBuffer)(cmd, img, layout::TRANSFER_SRC, rb, 1, &c);
             self.qbarrier(img, (stage::TRANSFER, access::TRANSFER_READ, layout::TRANSFER_SRC, self.family), (stage::BOTTOM, access::NONE, layout::GENERAL, QUEUE_FAMILY_FOREIGN));
             let mb = MemoryBarrier { s_type: st::MEMORY_BARRIER, p_next: std::ptr::null(), src_access: access::TRANSFER_WRITE, dst_access: access::HOST_READ };
             (f.vkCmdPipelineBarrier)(cmd, stage::TRANSFER, stage::HOST, 0, 1, &mb, 0, std::ptr::null(), 0, std::ptr::null());
@@ -1889,7 +1907,7 @@ impl Gpu {
             check((f.vkQueueSubmit)(self.queue, 1, &si, self.fence), "vkQueueSubmit")?;
             check((f.vkWaitForFences)(self.dev, 1, &self.fence, 1, 5_000_000_000), "vkWaitForFences")?;
             (f.vkResetFences)(self.dev, 1, &self.fence);
-            Ok(std::slice::from_raw_parts(self.outs[k].readback.ptr as *const u32, (w * h) as usize).to_vec())
+            Ok(std::slice::from_raw_parts(rb_ptr as *const u32, (w * h) as usize).to_vec())
         }
     }
 
@@ -1932,8 +1950,22 @@ impl Gpu {
         if raw.is_empty() {
             return Ok(Vec::new());
         }
+        // The arena: the last frame's done with (waited for). Big buffers made for a peak (a
+        // wallpaper, a large window's frame going up) go once frames have long needed little.
+        let used: u64 = self.arena.iter().map(|a| a.1).sum();
+        let small = self.arena.len() == 1 && self.arena[0].0.size <= 8 << 20;
+        self.arena_idle = if used <= 8 << 20 && !self.arena.is_empty() && !small { self.arena_idle + 1 } else { 0 };
+        if self.arena_idle > 600 {
+            for (b, _) in std::mem::take(&mut self.arena) {
+                unsafe { self.free_buffer(&b) };
+            }
+            self.arena_idle = 0;
+        }
         for a in &mut self.arena {
             a.1 = 0;
+        }
+        if matches!(sink, Sink::Canvas(_)) {
+            unsafe { self.readback(k)? };
         }
         let mut ups = Vec::new();
         unsafe {
@@ -2433,7 +2465,8 @@ impl Gpu {
         }
         let t_rb = std::time::Instant::now();
         if let Sink::Canvas(cv) = sink {
-            let rb = unsafe { std::slice::from_raw_parts(self.outs[k].readback.ptr as *const u32, (w * h) as usize) };
+            let ptr = self.outs[k].readback.as_ref().ok_or("no readback buffer")?.ptr;
+            let rb = unsafe { std::slice::from_raw_parts(ptr as *const u32, (w * h) as usize) };
             for r in &rects {
                 for y in r.y..r.y1() {
                     let o = y as usize * w as usize;
@@ -3133,8 +3166,8 @@ impl Gpu {
                 extent: [r.w as u32, r.h as u32, 1],
             })
             .collect();
-        if !back.is_empty() {
-            (f.vkCmdCopyImageToBuffer)(cmd, out.target.img, layout::TRANSFER_SRC, out.readback.buf, back.len() as u32, back.as_ptr());
+        if let Some(rb) = out.readback.as_ref().filter(|_| !back.is_empty()) {
+            (f.vkCmdCopyImageToBuffer)(cmd, out.target.img, layout::TRANSFER_SRC, rb.buf, back.len() as u32, back.as_ptr());
         }
         // ... and back to the client.
         for &(img, _) in dmas {
