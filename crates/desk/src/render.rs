@@ -590,6 +590,27 @@ pub fn render_output(d: &mut Desk, oi: usize, cv: &mut Canvas, damage: &Damage) 
     rects
 }
 
+/// A frame of output `oi` (`w`×`h`) straight into the GPU's monitor buffer `idx` (KMS,
+/// drm.rs), with what that buffer missed. None: the GPU failed (and is gone: the CPU draws
+/// from now on).
+pub fn render_scan(d: &mut Desk, oi: usize, w: i32, h: i32, damage: &Damage, idx: usize, missed: &[Rect]) -> Option<Vec<Rect>> {
+    let mut g = d.gpu.take()?;
+    match g.render_scan(d, oi, w, h, damage, idx, missed) {
+        Ok(r) => {
+            d.gpu = Some(g);
+            d.cursor_drawn = cursor_rect(d);
+            frames_done(d, oi);
+            Some(r)
+        }
+        Err(e) => {
+            eprintln!("resc-desk: render: Vulkan failed ({e}), CPU from now on");
+            drop(g);
+            crate::gpu::renderer_lost();
+            None
+        }
+    }
+}
+
 /// Frame callbacks for every surface on output `oi` (a frame of it went out).
 pub fn frames_done(d: &mut Desk, oi: usize) {
     let now = d.now_ms();

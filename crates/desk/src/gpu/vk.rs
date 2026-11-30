@@ -161,7 +161,9 @@ pub mod sx {
     pub const PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO: u32 = 1000071000;
     pub const EXTERNAL_IMAGE_FORMAT_PROPERTIES: u32 = 1000071001;
     pub const EXTERNAL_MEMORY_IMAGE_CREATE_INFO: u32 = 1000072001;
+    pub const EXPORT_MEMORY_ALLOCATE_INFO: u32 = 1000072002;
     pub const IMPORT_MEMORY_FD_INFO: u32 = 1000074000;
+    pub const MEMORY_GET_FD_INFO: u32 = 1000074002;
     pub const MEMORY_FD_PROPERTIES: u32 = 1000074001;
     pub const IMPORT_SEMAPHORE_FD_INFO: u32 = 1000079000;
     pub const MEMORY_DEDICATED_ALLOCATE_INFO: u32 = 1000127001;
@@ -175,6 +177,7 @@ pub const HANDLE_DMA_BUF: u32 = 0x200;
 pub const SEMAPHORE_HANDLE_SYNC_FD: u32 = 0x10;
 pub const SEMAPHORE_IMPORT_TEMPORARY: u32 = 1;
 pub const TILING_DRM_FORMAT_MODIFIER: u32 = 1000158000;
+pub const TILING_LINEAR: u32 = 1;
 pub const FORMAT_R8G8B8A8_UNORM: u32 = 37;
 pub const FORMAT_FEATURE_SAMPLED_IMAGE: u32 = 1;
 pub const EXTERNAL_MEMORY_IMPORTABLE: u32 = 4;
@@ -305,6 +308,28 @@ pub struct ImportMemoryFdInfo {
     pub p_next: P,
     pub handle_type: u32,
     pub fd: i32,
+}
+
+#[repr(C)]
+pub struct ExportMemoryAllocateInfo {
+    pub s_type: u32,
+    pub p_next: P,
+    pub handle_types: u32,
+}
+
+#[repr(C)]
+pub struct MemoryGetFdInfo {
+    pub s_type: u32,
+    pub p_next: P,
+    pub memory: H,
+    pub handle_type: u32,
+}
+
+#[repr(C)]
+pub struct ImageSubresource {
+    pub aspect: u32,
+    pub mip: u32,
+    pub layer: u32,
 }
 
 #[repr(C)]
@@ -1082,6 +1107,7 @@ fns!(Device {
     vkCmdCopyBufferToImage: fn(H, H, H, u32, u32, *const BufferImageCopy);
     vkCmdCopyImageToBuffer: fn(H, H, u32, H, u32, *const BufferImageCopy);
     vkCmdCopyImage: fn(H, H, u32, H, u32, u32, *const ImageCopy);
+    vkGetImageSubresourceLayout: fn(H, H, *const ImageSubresource, *mut SubresourceLayout);
     vkCmdBlitImage: fn(H, H, u32, H, u32, u32, *const ImageBlit, u32);
     vkCmdBeginRendering: fn(H, *const RenderingInfo);
     vkCmdEndRendering: fn(H);
@@ -1099,6 +1125,7 @@ fns!(Device {
 // Entry points of the dma-buf extensions (only there when they are enabled).
 fns!(DmaFns {
     vkGetMemoryFdPropertiesKHR: fn(H, u32, i32, *mut MemoryFdProperties) -> i32;
+    vkGetMemoryFdKHR: fn(H, *const MemoryGetFdInfo, *mut i32) -> i32;
 });
 
 fns!(SemFns {

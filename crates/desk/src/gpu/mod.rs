@@ -27,7 +27,7 @@ use crate::render::{Canvas, GpuItem, Xf};
 use crate::state::{SKey, WKey};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::rc::{Rc, Weak};
 use vk::*;
 
@@ -298,6 +298,9 @@ pub struct Gpu {
     /// The dma-buf each surface showed last (its import's key) and what of it (uv): a closing
     /// window goes with that picture.
     last_dma: HashMap<SKey, (usize, [f32; 4])>,
+    /// Monitors' own buffers (by output id) the frame goes into straight (`scan_export`): the
+    /// KMS backend shows them as they are, nothing read back.
+    scans: HashMap<u32, Vec<Scan>>,
     /// Upload buffers for this frame's texture data, each with how much of it is taken.
     arena: Vec<(Buffer, u64)>,
     family: u32,
@@ -328,6 +331,28 @@ enum Vin {
     None,
     Glass,
     Seg,
+}
+
+/// One of a monitor's buffers the frame is copied into on the GPU (linear, its memory a
+/// dma-buf the KMS backend made a framebuffer of); `init`: written once (its layout known).
+struct Scan {
+    img: Image,
+    init: bool,
+}
+
+/// A monitor buffer for the KMS backend: its dma-buf, row pitch, offset and modifier.
+pub struct ScanExport {
+    pub fd: OwnedFd,
+    pub stride: u32,
+    pub offset: u32,
+    pub modifier: u64,
+}
+
+/// Where a frame goes: back into the backend's canvas (read back), or into monitor buffer
+/// `idx` with what it missed since it was last drawn into (copied on the GPU).
+enum Sink<'a, 'b> {
+    Canvas(&'a mut Canvas<'b>),
+    Scan(usize, &'a [Rect]),
 }
 
 /// A client's dma-buf as an image.
@@ -837,6 +862,7 @@ impl Gpu {
             ghost_tex: HashMap::new(),
             ghost_dma: HashMap::new(),
             last_dma: HashMap::new(),
+            scans: HashMap::new(),
             arena: Vec::new(),
             family,
             dma_formats: if dma.is_some() { dma_formats } else { Vec::new() },
@@ -1693,9 +1719,140 @@ impl Gpu {
     /// date, then the frame on the GPU and back where the damage grew to. Returns the rects
     /// that changed.
     pub fn render(&mut self, d: &mut Desk, oi: usize, cv: &mut Canvas, damage: &Damage) -> R<Vec<Rect>> {
+        let (w, h) = (cv.w, cv.h);
+        self.render_into(d, oi, w, h, damage, Sink::Canvas(cv))
+    }
+
+    /// The frame of output `oi` (`w`×`h`) straight into its monitor buffer `idx` (made by
+    /// `scan_export`): what changed is drawn, and that with what the buffer `missed` is
+    /// copied into it on the GPU. Nothing comes back to the CPU.
+    pub fn render_scan(&mut self, d: &mut Desk, oi: usize, w: i32, h: i32, damage: &Damage, idx: usize, missed: &[Rect]) -> R<Vec<Rect>> {
+        self.render_into(d, oi, w, h, damage, Sink::Scan(idx, missed))
+    }
+
+    /// `n` buffers for monitor (output id) `out_id`, `w`×`h`, the frame goes into straight
+    /// (`render_scan`): linear B8G8R8A8 (DRM XRGB8888), in device memory exported as dma-bufs
+    /// the KMS backend makes framebuffers of. Their old ones go.
+    pub fn scan_export(&mut self, out_id: u32, w: i32, h: i32, n: usize) -> R<Vec<ScanExport>> {
+        self.scan_free(out_id);
+        let dma = *self.dma.as_ref().ok_or("no dma-buf export here")?;
+        let mut made = Vec::new();
+        let mut out = Vec::new();
+        for _ in 0..n {
+            match unsafe { self.scan_image(&dma, w, h) } {
+                Ok((img, ex)) => {
+                    made.push(Scan { img, init: false });
+                    out.push(ex);
+                }
+                Err(e) => {
+                    for sc in made {
+                        unsafe { self.free_image(&sc.img) };
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        self.scans.insert(out_id, made);
+        Ok(out)
+    }
+
+    unsafe fn scan_image(&self, dma: &DmaFns, w: i32, h: i32) -> R<(Image, ScanExport)> {
+        let null = std::ptr::null();
+        let ext = ExternalMemoryImageCreateInfo { s_type: sx::EXTERNAL_MEMORY_IMAGE_CREATE_INFO, p_next: null, handle_types: HANDLE_DMA_BUF };
+        let ci = ImageCreateInfo {
+            s_type: st::IMAGE_CREATE_INFO,
+            p_next: &ext as *const _ as P,
+            flags: 0,
+            image_type: IMAGE_TYPE_2D,
+            format: FMT,
+            extent: [w as u32, h as u32, 1],
+            mip_levels: 1,
+            array_layers: 1,
+            samples: 1,
+            tiling: TILING_LINEAR,
+            usage: usage::TRANSFER_DST,
+            sharing: 0,
+            qf_count: 0,
+            qfs: null as *const u32,
+            initial_layout: layout::UNDEFINED,
+        };
+        let mut img = 0;
+        check((self.f.vkCreateImage)(self.dev, &ci, null, &mut img), "vkCreateImage (monitor buffer)")?;
+        let mut req = MemoryRequirements::default();
+        (self.f.vkGetImageMemoryRequirements)(self.dev, img, &mut req);
+        let ty = match self.mem_type(req.type_bits, &[mem::DEVICE_LOCAL, 0]) {
+            Ok(t) => t,
+            Err(e) => {
+                (self.f.vkDestroyImage)(self.dev, img, null);
+                return Err(e);
+            }
+        };
+        let ded = MemoryDedicatedAllocateInfo { s_type: sx::MEMORY_DEDICATED_ALLOCATE_INFO, p_next: null, image: img, buffer: 0 };
+        let exp = ExportMemoryAllocateInfo { s_type: sx::EXPORT_MEMORY_ALLOCATE_INFO, p_next: &ded as *const _ as P, handle_types: HANDLE_DMA_BUF };
+        let ai = MemoryAllocateInfo { s_type: st::MEMORY_ALLOCATE_INFO, p_next: &exp as *const _ as P, size: req.size, type_index: ty };
+        let mut memh = 0;
+        if (self.f.vkAllocateMemory)(self.dev, &ai, null, &mut memh) != SUCCESS {
+            (self.f.vkDestroyImage)(self.dev, img, null);
+            return Err("vkAllocateMemory (monitor buffer)".into());
+        }
+        let image = Image { img, mem: memh, view: 0 };
+        if (self.f.vkBindImageMemory)(self.dev, img, memh, 0) != SUCCESS {
+            self.free_image(&image);
+            return Err("vkBindImageMemory (monitor buffer)".into());
+        }
+        let sub = ImageSubresource { aspect: ASPECT_COLOR, mip: 0, layer: 0 };
+        let mut lay = SubresourceLayout { offset: 0, size: 0, row_pitch: 0, array_pitch: 0, depth_pitch: 0 };
+        (self.f.vkGetImageSubresourceLayout)(self.dev, img, &sub, &mut lay);
+        let gi = MemoryGetFdInfo { s_type: sx::MEMORY_GET_FD_INFO, p_next: null, memory: memh, handle_type: HANDLE_DMA_BUF };
+        let mut fd = -1;
+        if (dma.vkGetMemoryFdKHR)(self.dev, &gi, &mut fd) != SUCCESS || fd < 0 {
+            self.free_image(&image);
+            return Err("vkGetMemoryFdKHR (monitor buffer)".into());
+        }
+        Ok((image, ScanExport { fd: OwnedFd::from_raw_fd(fd), stride: lay.row_pitch as u32, offset: lay.offset as u32, modifier: 0 }))
+    }
+
+    /// Monitor `out_id`'s buffers go (it went, or changed size, or draws the old way again).
+    pub fn scan_free(&mut self, out_id: u32) {
+        if let Some(v) = self.scans.remove(&out_id) {
+            unsafe {
+                (self.f.vkDeviceWaitIdle)(self.dev);
+                for sc in v {
+                    self.free_image(&sc.img);
+                }
+            }
+        }
+    }
+
+    /// Reads monitor buffer `idx` of `out_id` back (`ctl direct-check`): copied on the GPU
+    /// into the output's readback buffer, what the monitor would show, to compare with the
+    /// frame read back the old way.
+    pub fn scan_peek(&mut self, out_id: u32, idx: usize, w: i32, h: i32) -> R<Vec<u32>> {
+        let img = self.scans.get(&out_id).and_then(|v| v.get(idx)).filter(|sc| sc.init).map(|sc| sc.img.img).ok_or("no drawn monitor buffer")?;
+        let k = self.outs.iter().position(|o| o.id == out_id).ok_or("no such output")?;
+        unsafe {
+            let (f, cmd) = (&self.f, self.cmd);
+            (f.vkResetCommandBuffer)(cmd, 0);
+            let bi = CommandBufferBeginInfo { s_type: st::COMMAND_BUFFER_BEGIN_INFO, p_next: std::ptr::null(), flags: ONE_TIME_SUBMIT, inheritance: std::ptr::null() };
+            check((f.vkBeginCommandBuffer)(cmd, &bi), "vkBeginCommandBuffer")?;
+            self.qbarrier(img, (stage::TOP, access::NONE, layout::GENERAL, QUEUE_FAMILY_FOREIGN), (stage::TRANSFER, access::TRANSFER_READ, layout::TRANSFER_SRC, self.family));
+            let c = BufferImageCopy { buffer_offset: 0, row_length: w as u32, image_height: h as u32, sub: SubresourceLayers::color(0), offset: [0, 0, 0], extent: [w as u32, h as u32, 1] };
+            (f.vkCmdCopyImageToBuffer)(cmd, img, layout::TRANSFER_SRC, self.outs[k].readback.buf, 1, &c);
+            self.qbarrier(img, (stage::TRANSFER, access::TRANSFER_READ, layout::TRANSFER_SRC, self.family), (stage::BOTTOM, access::NONE, layout::GENERAL, QUEUE_FAMILY_FOREIGN));
+            let mb = MemoryBarrier { s_type: st::MEMORY_BARRIER, p_next: std::ptr::null(), src_access: access::TRANSFER_WRITE, dst_access: access::HOST_READ };
+            (f.vkCmdPipelineBarrier)(cmd, stage::TRANSFER, stage::HOST, 0, 1, &mb, 0, std::ptr::null(), 0, std::ptr::null());
+            check((f.vkEndCommandBuffer)(cmd), "vkEndCommandBuffer")?;
+            let si = SubmitInfo { s_type: st::SUBMIT_INFO, p_next: std::ptr::null(), wait_count: 0, wait_sems: std::ptr::null(), wait_stages: std::ptr::null(), cmd_count: 1, cmds: &self.cmd, signal_count: 0, signal_sems: std::ptr::null() };
+            check((f.vkQueueSubmit)(self.queue, 1, &si, self.fence), "vkQueueSubmit")?;
+            check((f.vkWaitForFences)(self.dev, 1, &self.fence, 1, 5_000_000_000), "vkWaitForFences")?;
+            (f.vkResetFences)(self.dev, 1, &self.fence);
+            Ok(std::slice::from_raw_parts(self.outs[k].readback.ptr as *const u32, (w * h) as usize).to_vec())
+        }
+    }
+
+    fn render_into(&mut self, d: &mut Desk, oi: usize, w: i32, h: i32, damage: &Damage, sink: Sink) -> R<Vec<Rect>> {
         let o = &d.outputs[oi];
         let xf = Xf::new(o.x, o.y, o.scale);
-        let (w, h) = (cv.w, cv.h);
         let bounds = Rect::new(0, 0, w, h);
         let k = unsafe { self.out(o.id, w, h, o.scale as f32)? };
         let fresh = self.outs[k].fresh;
@@ -1708,6 +1865,21 @@ impl Gpu {
         if fresh {
             damage.add(bounds);
         }
+        // A monitor buffer behind on what it missed: nothing new, but it is caught up (those
+        // rects drawn again, as they are).
+        let scan = match &sink {
+            Sink::Scan(idx, missed) => {
+                let out_id = d.outputs[oi].id;
+                let img = self.scans.get(&out_id).and_then(|v| v.get(*idx)).map(|sc| (sc.img.img, sc.init)).ok_or("no such monitor buffer")?;
+                if damage.rects.is_empty() {
+                    for r in missed.iter() {
+                        damage.add(*r);
+                    }
+                }
+                Some((out_id, *idx, img.0, img.1, missed.iter().map(|r| r.intersect(&bounds)).filter(|r| !r.is_empty()).collect::<Vec<Rect>>()))
+            }
+            Sink::Canvas(_) => None,
+        };
         let raw: Vec<Rect> = damage.rects.iter().map(|r| r.intersect(&bounds)).filter(|r| !r.is_empty()).collect();
         if raw.is_empty() {
             return Ok(Vec::new());
@@ -2145,7 +2317,8 @@ impl Gpu {
                 self.outs[k].gcache.insert(op.id, GCache { img, set, level, under: 0, fresh: true });
             }
             self.write_instances(k, &ops, s);
-            captured = self.record(k, &ups, &lcopy, &rects, &ops, &draws, &[ldraws, l2draws], &dmas, s, lw.as_ref())?;
+            let to_scan = scan.as_ref().map(|(_, _, img, init, missed)| (*img, *init, missed.as_slice()));
+            captured = self.record(k, &ups, &lcopy, &rects, &ops, &draws, &[ldraws, l2draws], &dmas, s, lw.as_ref(), to_scan)?;
             let stages = vec![stage::FRAGMENT; waits.len()];
             let si = SubmitInfo {
                 s_type: st::SUBMIT_INFO,
@@ -2180,14 +2353,21 @@ impl Gpu {
             }
         }
 
-        // The frame back into the backend's buffer.
+        // The frame back into the backend's buffer (a monitor buffer has it already).
+        if let Some((out_id, idx, ..)) = scan {
+            if let Some(sc) = self.scans.get_mut(&out_id).and_then(|v| v.get_mut(idx)) {
+                sc.init = true;
+            }
+        }
         let t_rb = std::time::Instant::now();
-        let rb = unsafe { std::slice::from_raw_parts(self.outs[k].readback.ptr as *const u32, (w * h) as usize) };
-        for r in &rects {
-            for y in r.y..r.y1() {
-                let o = y as usize * w as usize;
-                let t = y as usize * cv.stride;
-                cv.px[t + r.x as usize..t + r.x1() as usize].copy_from_slice(&rb[o + r.x as usize..o + r.x1() as usize]);
+        if let Sink::Canvas(cv) = sink {
+            let rb = unsafe { std::slice::from_raw_parts(self.outs[k].readback.ptr as *const u32, (w * h) as usize) };
+            for r in &rects {
+                for y in r.y..r.y1() {
+                    let o = y as usize * w as usize;
+                    let t = y as usize * cv.stride;
+                    cv.px[t + r.x as usize..t + r.x1() as usize].copy_from_slice(&rb[o + r.x as usize..o + r.x1() as usize]);
+                }
             }
         }
         if crate::prof::on() {
@@ -2716,7 +2896,7 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn record(&self, k: usize, ups: &[Upload], lcopy: &[Vec<Rect>; 2], rects: &[Rect], ops: &[GlassOp], draws: &[Draw], ldraws: &[Vec<Draw>; 2], dmas: &[(H, bool)], s: f32, live: Option<&LiveRec>) -> R<Vec<bool>> {
+    unsafe fn record(&self, k: usize, ups: &[Upload], lcopy: &[Vec<Rect>; 2], rects: &[Rect], ops: &[GlassOp], draws: &[Draw], ldraws: &[Vec<Draw>; 2], dmas: &[(H, bool)], s: f32, live: Option<&LiveRec>, scan: Option<(H, bool, &[Rect])>) -> R<Vec<bool>> {
         let mut captured = vec![false; ops.len()];
         let out = &self.outs[k];
         let (f, cmd) = (&self.f, self.cmd);
@@ -2839,8 +3019,29 @@ impl Gpu {
             (f.vkCmdEndRendering)(cmd);
         }
 
-        // 3. Back to the CPU.
+        // 3. Into the monitor's own buffer (what changed, and what it missed), on the GPU; it
+        // goes back to the display (the foreign queue) when done.
         self.barrier(out.target.img, col, (stage::COLOR_OUTPUT, access::COLOR_WRITE, layout::COLOR_ATTACHMENT), (stage::TRANSFER, access::TRANSFER_READ, layout::TRANSFER_SRC));
+        if let Some((img, init, missed)) = scan {
+            let old = if init { (stage::TOP, access::NONE, layout::GENERAL, QUEUE_FAMILY_FOREIGN) } else { (stage::TOP, access::NONE, layout::UNDEFINED, QUEUE_FAMILY_IGNORED) };
+            let dst_qf = if init { self.family } else { QUEUE_FAMILY_IGNORED };
+            self.qbarrier(img, old, (stage::TRANSFER, access::TRANSFER_WRITE, layout::TRANSFER_DST, dst_qf));
+            let copies: Vec<ImageCopy> = rects
+                .iter()
+                .chain(missed.iter())
+                .map(|r| ImageCopy { src_sub: SubresourceLayers::color(0), src_offset: [r.x, r.y, 0], dst_sub: SubresourceLayers::color(0), dst_offset: [r.x, r.y, 0], extent: [r.w as u32, r.h as u32, 1] })
+                .collect();
+            if !copies.is_empty() {
+                (f.vkCmdCopyImage)(cmd, out.target.img, layout::TRANSFER_SRC, img, layout::TRANSFER_DST, copies.len() as u32, copies.as_ptr());
+            }
+            self.qbarrier(img, (stage::TRANSFER, access::TRANSFER_WRITE, layout::TRANSFER_DST, self.family), (stage::BOTTOM, access::NONE, layout::GENERAL, QUEUE_FAMILY_FOREIGN));
+            for &(img, _) in dmas {
+                self.qbarrier(img, (stage::FRAGMENT, access::SHADER_READ, layout::SHADER_READ, self.family), (stage::BOTTOM, access::NONE, layout::GENERAL, QUEUE_FAMILY_FOREIGN));
+            }
+            check((f.vkEndCommandBuffer)(cmd), "vkEndCommandBuffer")?;
+            return Ok(captured);
+        }
+        // 3. Back to the CPU.
         let back: Vec<BufferImageCopy> = rects
             .iter()
             .map(|r| BufferImageCopy {
@@ -2871,6 +3072,11 @@ impl Drop for Gpu {
         unsafe {
             let null = std::ptr::null();
             (self.f.vkDeviceWaitIdle)(self.dev);
+            for (_, v) in std::mem::take(&mut self.scans) {
+                for sc in v {
+                    self.free_image(&sc.img);
+                }
+            }
             for o in std::mem::take(&mut self.outs) {
                 self.free_out(&o);
             }

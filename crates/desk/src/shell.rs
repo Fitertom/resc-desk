@@ -1367,6 +1367,10 @@ pub fn tick(d: &mut Desk) -> bool {
     let now = d.now_ms();
     let dt = (now.wrapping_sub(d.overlay.anim_ms) as f64 / 1000.0).clamp(0.0, 0.05);
     let dt = if d.overlay.slowmo > 0.0 { dt * d.overlay.slowmo as f64 } else { dt };
+    // Animations off: everything goes straight where it is going (a step past every
+    // animation's end; springs snap); the start-up animation and the live wallpaper still run.
+    let real = dt;
+    let dt = if d.display_cfg.anim_off { 10.0 } else { dt };
     d.overlay.anim_ms = now;
     if d.overlay.tb_anim.len() != d.outputs.len() {
         d.overlay.tb_anim.resize(d.outputs.len(), TbAnim::default());
@@ -1428,11 +1432,11 @@ pub fn tick(d: &mut Desk) -> bool {
     moving |= crate::life::tick(d, dt as f32);
     moving |= crate::alttab::tick(d, dt as f32);
     moving |= crate::startanim::tick(d, dt as f32);
-    moving |= crate::boot::tick(d, dt as f32);
+    moving |= crate::boot::tick(d, real as f32);
     moving |= crate::osd::tick(d, dt as f32);
     moving |= crate::clipboard::tick(d, dt as f32);
     moving |= crate::toast::tick(d, dt as f32);
-    moving |= crate::livewall::tick(d, dt as f32);
+    moving |= crate::livewall::tick(d, real as f32);
     moving |= lens_tick(d, dt as f32);
     moving
 }

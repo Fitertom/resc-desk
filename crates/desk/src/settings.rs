@@ -136,6 +136,8 @@ enum Sw {
     Sounds,
     /// Every animation ten times slower.
     AnimSlow,
+    /// Animations at all.
+    Anims,
     TbDesk,
     /// The Bluetooth adapter's power.
     BtPower,
@@ -314,6 +316,7 @@ struct Model {
     live_pic: bool,
     sounds: bool,
     anim_slow: bool,
+    anims: bool,
     error: Option<String>,
 }
 
@@ -404,6 +407,7 @@ fn fetch() -> Model {
             }
             "sounds" => m.sounds = v != "off",
             "anim_slow" => m.anim_slow = v == "on",
+            "animations" => m.anims = v != "off",
             "mon" if n.len() >= 12 => m.mons.push(Mon {
                 name: n[0].to_string(),
                 on: n[1] == "1",
@@ -1214,7 +1218,7 @@ impl App {
         self.anims.drive(AK::Switch(Sw::Frost), on(self.m.frosted), SPR_SWITCH);
         self.anims.drive(AK::Switch(Sw::Glue), on(self.m.glue), SPR_SWITCH);
         let mon = self.sel_mon().cloned().unwrap_or_default();
-        for (sw, v) in [(Sw::Primary, mon.primary), (Sw::MonOn, mon.on), (Sw::Vrr, mon.vrr), (Sw::Hdr, mon.hdr), (Sw::TbAll, self.m.taskbar_all), (Sw::TbAuto, self.m.taskbar_autohide), (Sw::TbDesk, self.m.taskbar_keep_desktop), (Sw::Live, self.m.live), (Sw::LivePic, self.m.live_pic), (Sw::Sounds, self.m.sounds), (Sw::AnimSlow, self.m.anim_slow)] {
+        for (sw, v) in [(Sw::Primary, mon.primary), (Sw::MonOn, mon.on), (Sw::Vrr, mon.vrr), (Sw::Hdr, mon.hdr), (Sw::TbAll, self.m.taskbar_all), (Sw::TbAuto, self.m.taskbar_autohide), (Sw::TbDesk, self.m.taskbar_keep_desktop), (Sw::Live, self.m.live), (Sw::LivePic, self.m.live_pic), (Sw::Sounds, self.m.sounds), (Sw::AnimSlow, self.m.anim_slow), (Sw::Anims, self.m.anims)] {
             self.anims.drive(AK::Switch(sw), on(v), SPR_SWITCH);
         }
         let app_on = self.app_index().map_or(false, |a| self.m.wins[a].on);
@@ -1333,6 +1337,12 @@ impl App {
                     format!("{:.0}px", self.win_bezel()),
                     "То же у окон. У заголовка обычного окна край не шире половины его высоты".into(),
                     Ctl::Slider(Sl::WinBezel),
+                ));
+                v.push((
+                    "Анимации".into(),
+                    String::new(),
+                    "Окна, «Пуск», панели и стекло двигаются. Выключите — всё появляется сразу: меньше работы процессору и видеокарте".into(),
+                    Ctl::Switch(Sw::Anims),
                 ));
                 v.push((
                     "Запуск программы".into(),
@@ -1935,6 +1945,11 @@ impl App {
             Ctl::Switch(Sw::TbDesk) => {
                 self.m.taskbar_keep_desktop = !self.m.taskbar_keep_desktop;
                 send(&format!("taskbar-desktop {}", if self.m.taskbar_keep_desktop { "on" } else { "off" }));
+                self.refresh();
+            }
+            Ctl::Switch(Sw::Anims) => {
+                self.m.anims = !self.m.anims;
+                send(&format!("animations {}", if self.m.anims { "on" } else { "off" }));
                 self.refresh();
             }
             Ctl::Switch(Sw::AnimSlow) => {

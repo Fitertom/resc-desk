@@ -423,6 +423,25 @@ pub struct Monitor {
     scanning: bool,
     scan_fails: u32,
     cursor: Option<HwCursor>,
+    /// Frames drawn straight into the GPU's buffers for it (gpu `scan_export`), made
+    /// framebuffers: no read back, no copy on the CPU. None: the dumb buffers.
+    direct: Option<Direct>,
+    /// It cannot (the export or ADDFB2 refused, the GPU failed): dumb buffers for good.
+    direct_off: bool,
+    /// The last frame went out of `direct` (switching kinds, the other is drawn whole).
+    last_direct: bool,
+    /// Direct frames the card would not show, in a row (three: dumb buffers for good).
+    direct_fails: u32,
+}
+
+/// A monitor's GPU buffers as framebuffers, their GEM handles, what each missed, and the size
+/// they are of.
+struct Direct {
+    fbs: Vec<u32>,
+    handles: Vec<u32>,
+    missed: Vec<Damage>,
+    w: i32,
+    h: i32,
 }
 
 impl Monitor {
@@ -738,6 +757,10 @@ impl Drm {
             scanning: false,
             scan_fails: 0,
             cursor: None,
+            direct: None,
+            direct_off: false,
+            last_direct: false,
+            direct_fails: 0,
             set: false,
             saved,
             shadow: vec![0xff00_0000; (w * h) as usize],
@@ -856,9 +879,15 @@ impl Drm {
             eprintln!("drm: {}: direct scanout off", self.mons[mi].name);
             self.cursor_off(mi);
         }
+        // Straight into the monitor's own buffers on the GPU, where it can.
+        if self.direct_wanted(mi) && self.present_direct(d, oi, mi, leaving) {
+            return;
+        }
         let mut dmg = super::take_damage(d, oi);
         let m = &mut self.mons[mi];
         let (ow, oh) = m.dims();
+        // Back from direct frames: these buffers are stale, the whole frame is drawn again.
+        let leaving = leaving || std::mem::take(&mut m.last_direct);
         if leaving {
             dmg.add(Rect::new(0, 0, ow, oh));
             for b in &mut m.bufs {
@@ -906,12 +935,173 @@ impl Drm {
         }
     }
 
+    /// Whether monitor `mi`'s frames go straight into GPU buffers: not turned, not HDR (the
+    /// CPU turns and widens those), mirrored by none, and not refused before. RESC_DIRECT=0:
+    /// never.
+    fn direct_wanted(&self, mi: usize) -> bool {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var("RESC_DIRECT").is_ok_and(|v| v == "0")) {
+            return false;
+        }
+        let m = &self.mons[mi];
+        !m.direct_off && m.rot == 0 && !m.deep && !matches!(m.role, Role::Mirror(_)) && !self.mons.iter().any(|x| x.role == Role::Mirror(m.name.clone()))
+    }
+
+    /// A frame of output `oi` straight into a GPU buffer of monitor `mi`, flipped in. False:
+    /// it could not (then never again for it); the dumb buffers take over from a whole frame.
+    fn present_direct(&mut self, d: &mut Desk, oi: usize, mi: usize, leaving: bool) -> bool {
+        let (w, h) = (self.mons[mi].w, self.mons[mi].h);
+        let full = Rect::new(0, 0, w, h);
+        if self.mons[mi].direct.as_ref().map_or(true, |x| x.w != w || x.h != h) && !self.make_direct(d, oi, mi) {
+            self.mons[mi].direct_off = true;
+            return false;
+        }
+        let mut dmg = super::take_damage(d, oi);
+        let m = &mut self.mons[mi];
+        let fresh = leaving || !m.last_direct;
+        let back = if m.set { 1 - m.front } else { m.front };
+        let missed = {
+            let dr = m.direct.as_mut().unwrap();
+            if fresh {
+                for x in &mut dr.missed {
+                    x.add(full);
+                }
+                dmg.add(full);
+            }
+            std::mem::take(&mut dr.missed[back])
+        };
+        let t = std::time::Instant::now();
+        let Some(painted) = crate::render::render_scan(d, oi, w, h, &dmg, back, &missed.rects) else {
+            // The GPU failed: the CPU draws from now on, into the dumb buffers.
+            eprintln!("drm: {}: direct frames off (the GPU failed)", self.mons[mi].name);
+            self.drop_direct(mi);
+            self.mons[mi].direct_off = true;
+            let r = d.outputs[oi].rect();
+            d.outputs[oi].damage.add(r);
+            return false;
+        };
+        let m = &mut self.mons[mi];
+        if let Some(dr) = m.direct.as_mut() {
+            for (i, x) in dr.missed.iter_mut().enumerate() {
+                if i != back {
+                    for r in &painted {
+                        x.add(*r);
+                    }
+                }
+            }
+        }
+        m.last_direct = true;
+        if crate::prof::on() {
+            let name = &d.outputs[oi].name;
+            crate::prof::since(&format!("{name} direct frame"), t);
+            let now = std::time::Instant::now();
+            if let Some(t) = self.mons[mi].last_present {
+                crate::prof::add(&format!("{name} frame gap"), (now - t).as_secs_f64() * 1000.0);
+            }
+            self.mons[mi].last_present = Some(now);
+        }
+        d.outputs[oi].frames += 1;
+        let shown = self.show(mi, back);
+        d.outputs[oi].frame_pending = shown && self.mons[mi].flip_pending;
+        if shown {
+            self.mons[mi].direct_fails = 0;
+        } else {
+            self.mons[mi].direct_fails += 1;
+            if self.mons[mi].direct_fails >= 3 {
+                // The card will not show them: the dumb buffers, from a whole frame.
+                eprintln!("drm: {}: direct frames off (not shown)", self.mons[mi].name);
+                self.drop_direct(mi);
+                self.mons[mi].direct_off = true;
+                let r = d.outputs[oi].rect();
+                d.outputs[oi].damage.add(r);
+            }
+        }
+        true
+    }
+
+    /// Two GPU buffers for monitor `mi` (output `oi`) as framebuffers. False: not here.
+    fn make_direct(&mut self, d: &mut Desk, oi: usize, mi: usize) -> bool {
+        self.drop_direct(mi);
+        let (w, h, name) = (self.mons[mi].w, self.mons[mi].h, self.mons[mi].name.clone());
+        let id = d.outputs[oi].id;
+        let Some(g) = d.gpu.as_mut() else { return false };
+        let ex = match g.scan_export(id, w, h, 2) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("drm: {name}: no direct frames ({e})");
+                return false;
+            }
+        };
+        let raw = self.fd.as_raw_fd();
+        let mut dr = Direct { fbs: Vec::new(), handles: Vec::new(), missed: vec![Damage::default(), Damage::default()], w, h };
+        for e in &ex {
+            let mut ph = PrimeHandle { fd: e.fd.as_raw_fd(), ..Default::default() };
+            if let Err(err) = unsafe { ioctl_ptr(raw, PRIME_FD_TO_HANDLE, &mut ph) } {
+                eprintln!("drm: {name}: no direct frames (PRIME import: {err})");
+                self.close_handles(&dr.handles);
+                self.rm_fbs(&dr.fbs);
+                g.scan_free(id);
+                return false;
+            }
+            dr.handles.push(ph.handle);
+            let mut cmd = FbCmd2 { width: w as u32, height: h as u32, pixel_format: crate::dmabuf::XRGB8888, ..Default::default() };
+            cmd.handles[0] = ph.handle;
+            cmd.pitches[0] = e.stride;
+            cmd.offsets[0] = e.offset;
+            cmd.modifier[0] = e.modifier;
+            cmd.flags = FB_MODIFIERS;
+            let mut ok = unsafe { ioctl_ptr(raw, ADDFB2, &mut cmd) };
+            if ok.is_err() {
+                // Without modifiers: linear as the buffer says.
+                cmd.flags = 0;
+                cmd.modifier[0] = 0;
+                ok = unsafe { ioctl_ptr(raw, ADDFB2, &mut cmd) };
+            }
+            if let Err(err) = ok {
+                eprintln!("drm: {name}: no direct frames ({w}x{h}, pitch {}: ADDFB2: {err})", e.stride);
+                self.close_handles(&dr.handles);
+                self.rm_fbs(&dr.fbs);
+                g.scan_free(id);
+                return false;
+            }
+            dr.fbs.push(cmd.fb_id);
+        }
+        eprintln!("drm: {name}: frames go straight into GPU buffers ({w}x{h}, pitch {})", ex[0].stride);
+        self.mons[mi].direct = Some(dr);
+        true
+    }
+
+    fn rm_fbs(&self, fbs: &[u32]) {
+        let raw = self.fd.as_raw_fd();
+        for f in fbs {
+            let mut id = *f;
+            let _ = unsafe { ioctl_ptr(raw, RMFB, &mut id) };
+        }
+    }
+
+    /// Monitor `mi`'s framebuffers of GPU buffers go (the buffers stay with the GPU until it
+    /// makes new ones or goes).
+    fn drop_direct(&mut self, mi: usize) {
+        if let Some(dr) = self.mons[mi].direct.take() {
+            self.rm_fbs(&dr.fbs);
+            self.close_handles(&dr.handles);
+            // One of them may have been on screen (removing it turns the CRTC off): the next
+            // frame sets the mode again rather than flipping.
+            self.mons[mi].set = false;
+            self.mons[mi].flip_pending = false;
+        }
+        self.mons[mi].last_direct = false;
+    }
+
     /// Puts buffer `back` of monitor `mi` on screen: the mode set first, else a page flip.
     /// False when it could not (the buffer then misses everything, for the next time).
     fn show(&mut self, mi: usize, back: usize) -> bool {
         let raw = self.fd.as_raw_fd();
         let m = &mut self.mons[mi];
-        let fb = m.bufs[back].fb;
+        let fb = match &m.direct {
+            Some(dr) if m.last_direct => dr.fbs[back],
+            _ => m.bufs[back].fb,
+        };
         if !m.set {
             let mut conn = m.conn;
             let mut req = zero_crtc();
@@ -949,7 +1139,10 @@ impl Drm {
                 // EBUSY and the like: the buffer stays unshown; redraw it next time.
                 eprintln!("drm: {}: page flip: {e}", m.name);
                 let all = if matches!(m.role, Role::Mirror(_)) { ALL } else { Rect::new(0, 0, m.w.max(m.h), m.w.max(m.h)) };
-                m.bufs[back].missed.add(all);
+                match m.direct.as_mut().filter(|_| m.last_direct) {
+                    Some(dr) => dr.missed[back].add(all),
+                    None => m.bufs[back].missed.add(all),
+                }
                 false
             }
         }
