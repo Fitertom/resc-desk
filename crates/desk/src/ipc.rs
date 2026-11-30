@@ -429,7 +429,7 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
             d.damage_all();
             crate::layout::save_config(d).map_err(|e| e.to_string())?;
         }
-        // sounds on|off: the start-up sound and the notification chime (chime.rs)
+        // sounds on|off: the notification chime (chime.rs)
         "sounds" => {
             d.display_cfg.sounds = match arg(0)? {
                 "on" => true,

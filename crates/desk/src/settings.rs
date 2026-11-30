@@ -1541,9 +1541,9 @@ impl App {
                 v.push(("Без звука".into(), String::new(), String::new(), Ctl::Switch(Sw::OutMute)));
                 v.push(("Устройство вывода".into(), String::new(), String::new(), Ctl::Devices(false)));
                 v.push((
-                    "Звуки системы".into(),
+                    "Звук уведомлений".into(),
                     String::new(),
-                    "Звук включения под взрыв заставки и короткий стеклянный звон, когда приходит уведомление".into(),
+                    "Короткий стеклянный звон, когда приходит уведомление".into(),
                     Ctl::Switch(Sw::Sounds),
                 ));
                 if !self.audio.sources.is_empty() {
