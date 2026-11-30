@@ -466,12 +466,11 @@ impl Xwm {
         if self.randr == 0 || d.outputs.is_empty() {
             return;
         }
-        let main = d.outputs[crate::monitors::primary_index(d).min(d.outputs.len() - 1)].name.clone();
-        let want = (main, d.outputs.len());
-        if self.randr_told.as_ref() == Some(&want) {
+        let main = &d.outputs[crate::monitors::primary_index(d).min(d.outputs.len() - 1)].name;
+        if self.randr_told.as_ref().is_some_and(|(n, c)| n == main && *c == d.outputs.len()) {
             return;
         }
-        self.randr_told = Some(want);
+        self.randr_told = Some((main.clone(), d.outputs.len()));
         let (major, root) = (self.randr, self.root);
         self.conn().ext_reply(major, 25, &root.to_le_bytes(), Tag::RandrRes);
     }

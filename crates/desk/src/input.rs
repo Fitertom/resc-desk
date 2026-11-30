@@ -169,7 +169,8 @@ fn send_leave(d: &mut Desk, sk: SKey) {
 fn send_motion(d: &mut Desk, sk: SKey, time: u32, lx: f64, ly: f64) {
     let Some((ck, _)) = client_of(d, sk) else { return };
     let Some(c) = d.clients.get_mut(ck) else { return };
-    for p in c.pointers.clone() {
+    for i in 0..c.pointers.len() {
+        let p = c.pointers[i];
         wl_pointer::evt::motion(&mut c.conn, p, time, Fixed::from_f64(lx), Fixed::from_f64(ly));
         ptr_frame(c, p);
     }

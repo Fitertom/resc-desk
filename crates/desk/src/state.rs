@@ -53,6 +53,8 @@ pub struct Client {
     pub sobjs: HashMap<u32, Obj>,
     pub next_sid: u32,
     pub dead: Option<String>,
+    /// Its socket is watched for room to write (what we had for it did not all go).
+    pub out_armed: bool,
     pub pointers: Vec<ObjId>,
     /// zwp_relative_pointer_v1 objects: raw mouse motion goes to them.
     pub rel_pointers: Vec<ObjId>,
@@ -72,6 +74,7 @@ impl Client {
             sobjs: HashMap::new(),
             next_sid: SERVER_ID_BASE,
             dead: None,
+            out_armed: false,
             pointers: vec![],
             rel_pointers: vec![],
             keyboards: vec![],

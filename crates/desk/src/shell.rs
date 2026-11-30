@@ -1379,6 +1379,11 @@ fn lens_tick(d: &mut Desk, dt: f32) -> bool {
 /// Advances the shell's springs; true while something still moves.
 pub fn tick(d: &mut Desk) -> bool {
     let now = d.now_ms();
+    // Ticked already this millisecond (a fast mouse wakes the loop thousands of times a
+    // second): nothing could move (no time went by).
+    if now == d.overlay.anim_ms && !d.display_cfg.anim_off && d.overlay.tb_anim.len() == d.outputs.len() {
+        return d.overlay.animating;
+    }
     let dt = (now.wrapping_sub(d.overlay.anim_ms) as f64 / 1000.0).clamp(0.0, 0.05);
     let dt = if d.overlay.slowmo > 0.0 { dt * d.overlay.slowmo as f64 } else { dt };
     // Animations off: everything goes straight where it is going (a step past every

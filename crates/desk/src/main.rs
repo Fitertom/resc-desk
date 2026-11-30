@@ -362,7 +362,10 @@ fn main() {
     let mut last_minute = clock::local_now().1;
     while d.running {
         let needs_paint = d.outputs.iter().any(|o| o.cursor_dirty || (!o.frame_pending && (!o.damage.is_empty() || o.wants_frame)));
-        let timeout = if needs_paint { 0 } else if d.overlay.animating { 8 } else { -1 };
+        // Animating with every output waiting for its flip: the flip wakes the loop (no
+        // 8 ms ticks meanwhile, their damage could not go out before it anyway).
+        let all_pending = !d.outputs.is_empty() && d.outputs.iter().all(|o| o.frame_pending);
+        let timeout = if needs_paint { 0 } else if d.overlay.animating && !all_pending { 8 } else { -1 };
         // Autoclickers and macros (mousebind.rs): woken for their next event.
         let timeout = match mousebind::wait_ms(&d) {
             Some(w) if timeout < 0 || w < timeout => w,

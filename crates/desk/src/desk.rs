@@ -204,14 +204,18 @@ impl Desk {
             if c.conn.pending_out() == 0 {
                 continue;
             }
+            // (The epoll set changed only when it must: not a syscall per client per pass.)
             match c.conn.flush() {
                 Ok(true) => {
-                    let _ = self.ep.modify(c.conn.raw_fd(), client_token(ck), sys::EPOLLIN);
+                    if std::mem::take(&mut c.out_armed) {
+                        let _ = self.ep.modify(c.conn.raw_fd(), client_token(ck), sys::EPOLLIN);
+                    }
                 }
                 Ok(false) => {
                     if c.conn.pending_out() > wl::wire::OUT_LIMIT {
                         c.kill("client not reading its socket".into());
-                    } else {
+                    } else if !c.out_armed {
+                        c.out_armed = true;
                         let _ = self.ep.modify(c.conn.raw_fd(), client_token(ck), sys::EPOLLIN | sys::EPOLLOUT);
                     }
                 }
