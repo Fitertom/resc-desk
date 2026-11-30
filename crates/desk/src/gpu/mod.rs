@@ -2146,7 +2146,8 @@ impl Gpu {
             let v: [[f32; 4]; 12] = [
                 [r.x as f32, r.y as f32, r.w as f32, r.h as f32],     // iRect
                 op.clip.map_or([0.0, 0.0, out.w as f32, out.h as f32], |c| [c.x as f32, c.y as f32, c.x1() as f32, c.y1() as f32]), // iClip
-                [t[0] / a, t[1] / a, t[2] / a, a],                      // iC0: the tint, straight alpha
+                // iC0: the tint, straight alpha (none at all: 0, not 0/0 — that drew black).
+                if a > 1e-5 { [t[0] / a, t[1] / a, t[2] / a, a] } else { [0.0; 4] },
                 [0.0; 4],                                               // iC1
                 [0.0; 4],                                               // iGrad
                 [1.0, 1.0, 1.0, border],                                // iBorder: hairline white
@@ -2559,6 +2560,12 @@ impl Gpu {
             },
             None => out.bd_set,
         };
+        // No frost asked: the backdrop as it is, sharp. (At 0 ui.frag frosts it a little, four
+        // taps ~1.5 px apart, made for a blurred backdrop: on a sharp one a soft double image.
+        // A frost of a thousandth of a pixel samples one point, from the full-size level.)
+        if Self::blur_for(out, op.sigma).is_none() {
+            ui[10] = 1e-3;
+        }
         ui[11] = 1.0;
         (f.vkCmdBindPipeline)(cmd, BIND_GRAPHICS, self.p_glass);
         (f.vkCmdBindDescriptorSets)(cmd, BIND_GRAPHICS, self.layout, 0, 1, &set, 0, std::ptr::null());
