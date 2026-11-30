@@ -52,6 +52,12 @@ const PRIME_FD_TO_HANDLE: u64 = ioc(RW, D, 0x2e, 12);
 const GEM_CLOSE: u64 = ioc(IOC_WRITE, D, 0x09, 8);
 const ADDFB2: u64 = ioc(RW, D, 0xB8, 104);
 const CURSOR: u64 = ioc(RW, D, 0xA3, 28);
+const WAIT_VBLANK: u64 = ioc(RW, D, 0x3a, 24);
+const VBLANK_RELATIVE: u32 = 0x1;
+const VBLANK_EVENT: u32 = 0x400_0000;
+const VBLANK_HIGH_CRTC_SHIFT: u32 = 1;
+const VBLANK_HIGH_CRTC_MASK: u32 = 0x3e;
+const EVENT_VBLANK: u32 = 1;
 const CAP_CURSOR_WIDTH: u64 = 8;
 const CAP_CURSOR_HEIGHT: u64 = 9;
 const FB_MODIFIERS: u32 = 2;
@@ -386,6 +392,11 @@ pub struct Monitor {
     pub name: String,
     conn: u32,
     crtc: u32,
+    /// The CRTC's index among the card's (vblank requests name it so).
+    pipe: u32,
+    /// A vblank event asked for instead of a frame (nothing to draw): its frame callbacks
+    /// go out when it comes.
+    vblank_pending: bool,
     mode: ModeInfo,
     pub w: i32,
     pub h: i32,
@@ -748,6 +759,8 @@ impl Drm {
             name,
             conn: cid,
             crtc,
+            pipe: crtcs.iter().position(|k| *k == crtc).unwrap_or(0) as u32,
+            vblank_pending: false,
             mode,
             w,
             h,
@@ -866,7 +879,7 @@ impl Drm {
 
     /// Draws output `oi` (monitor `mi`) and flips it in; with nothing to flip in yet, sets the mode.
     pub fn present(&mut self, d: &mut Desk, oi: usize, mi: usize) {
-        if self.paused || self.mons[mi].flip_pending {
+        if self.paused || self.mons[mi].flip_pending || self.mons[mi].vblank_pending {
             d.outputs[oi].frame_pending = true;
             return;
         }
@@ -886,6 +899,12 @@ impl Drm {
             if !d.outputs[oi].hw_cursor {
                 self.cursor_off(mi);
             }
+        }
+        // Nothing changed (a client only wants its frame callback, or what changed was on
+        // another monitor): no frame drawn or flipped, the callbacks go out on the next vblank,
+        // paced as frames would be.
+        if !leaving && d.outputs[oi].damage.is_empty() && self.idle_tick(d, oi, mi) {
+            return;
         }
         // Straight into the monitor's own buffers on the GPU, where it can.
         if self.direct_wanted(mi) && self.present_direct(d, oi, mi, leaving) {
@@ -1121,6 +1140,7 @@ impl Drm {
             req.mode = m.mode;
             m.front = back;
             m.gen += 1;
+            m.vblank_pending = false;
             m.flip_pending = false;
             m.shown = None;
             m.pending_scan = None;
@@ -1216,6 +1236,7 @@ impl Drm {
         m.set = false;
         m.flip_pending = false;
         m.gen += 1;
+        m.vblank_pending = false;
     }
 
     fn set_vrr(&mut self, i: usize, on: bool) {
@@ -1324,6 +1345,7 @@ impl Drm {
                         m.set = false;
                         m.front = 0;
                         m.gen += 1;
+                        m.vblank_pending = false;
                         m.flip_pending = false;
                         m.shown = None;
                         m.pending_scan = None;
@@ -1424,6 +1446,17 @@ impl Drm {
                 let len = u32::from_ne_bytes(buf[at + 4..at + 8].try_into().unwrap()) as usize;
                 if len < 8 || at + len > n as usize {
                     break;
+                }
+                if ty == EVENT_VBLANK && len >= 16 {
+                    let user = u64::from_ne_bytes(buf[at + 8..at + 16].try_into().unwrap());
+                    let (mi, gen) = ((user & 0xffff_ffff) as usize, (user >> 32) as u32);
+                    if let Some(m) = self.mons.get_mut(mi).filter(|m| m.gen == gen && m.vblank_pending) {
+                        m.vblank_pending = false;
+                        if let Some(oi) = (m.out_id != 0).then(|| d.output_index(m.out_id)).flatten() {
+                            d.outputs[oi].frame_pending = false;
+                            crate::render::frames_done(d, oi);
+                        }
+                    }
                 }
                 if ty == EVENT_FLIP_COMPLETE && len >= 16 {
                     let user = u64::from_ne_bytes(buf[at + 8..at + 16].try_into().unwrap());
@@ -1663,6 +1696,31 @@ impl Drm {
         true
     }
 
+    /// A vblank event asked for on monitor `mi` instead of a frame, when its buffers need
+    /// nothing (shown as itself, the mode set, the way frames go unchanged). False: a frame.
+    fn idle_tick(&mut self, d: &mut Desk, oi: usize, mi: usize) -> bool {
+        let wanted = self.direct_wanted(mi);
+        let m = &self.mons[mi];
+        if !m.set || m.role != Role::Show || m.last_direct != wanted || (wanted && m.direct.is_none()) {
+            return false;
+        }
+        let ty = VBLANK_RELATIVE | VBLANK_EVENT | ((m.pipe << VBLANK_HIGH_CRTC_SHIFT) & VBLANK_HIGH_CRTC_MASK);
+        let mut req = [0u8; 24];
+        req[0..4].copy_from_slice(&ty.to_ne_bytes());
+        req[4..8].copy_from_slice(&1u32.to_ne_bytes());
+        req[8..16].copy_from_slice(&(mi as u64 | (m.gen as u64) << 32).to_ne_bytes());
+        if unsafe { ioctl_ptr(self.fd.as_raw_fd(), WAIT_VBLANK, &mut req) }.is_err() {
+            return false;
+        }
+        let _ = super::take_damage(d, oi);
+        self.mons[mi].vblank_pending = true;
+        d.outputs[oi].frame_pending = true;
+        if crate::prof::on() {
+            crate::prof::add(&format!("{} idle tick", d.outputs[oi].name), 0.0);
+        }
+        true
+    }
+
     /// Whether monitor `mi` (output `oi`) shows the pointer on its cursor plane rather than in
     /// our frames: upright, SDR (the plane is 8-bit sRGB), shown as itself and mirrored
     /// nowhere (a mirror copies our frame), the pointer no bigger than the plane, the plane
@@ -1766,6 +1824,7 @@ impl Drm {
             m.set = false;
             m.flip_pending = false;
             m.gen += 1;
+            m.vblank_pending = false;
             m.shown = None;
             m.pending_scan = None;
             m.scanning = false;

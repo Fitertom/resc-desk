@@ -1363,9 +1363,16 @@ fn apply_state(d: &mut Desk, sk: SKey, p: Pending) {
         crate::shell::peek_commit(d, sk);
     }
     // A frame callback with no damage still needs a frame tick.
+    // Only on the monitors it shows on (they send the callbacks); anywhere while things move
+    // (a window flying to another monitor), or when where it is is not known.
     if !d.surfaces[sk].frame_cbs.is_empty() {
+        let s = &d.surfaces[sk];
+        let at = d.surface_origin(sk).map(|(x, y)| Rect::new(x, y, s.w.max(1), s.h.max(1)));
+        let anim = d.overlay.animating;
         for o in d.outputs.iter_mut() {
-            o.wants_frame = true;
+            if anim || at.map_or(true, |r| r.overlaps(&o.rect())) {
+                o.wants_frame = true;
+            }
         }
     }
 }
