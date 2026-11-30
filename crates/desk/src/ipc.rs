@@ -429,6 +429,16 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
             d.damage_all();
             crate::layout::save_config(d).map_err(|e| e.to_string())?;
         }
+        // anim-slow on|off: every animation ten times slower, kept (slowmo 0.1)
+        "anim-slow" => {
+            d.display_cfg.anim_slow = match arg(0)? {
+                "on" => true,
+                "off" => false,
+                _ => return Err("anim-slow on|off".into()),
+            };
+            d.overlay.slowmo = if d.display_cfg.anim_slow { 0.1 } else { 0.0 };
+            crate::layout::save_config(d).map_err(|e| e.to_string())?;
+        }
         // sounds on|off: the notification chime (chime.rs)
         "sounds" => {
             d.display_cfg.sounds = match arg(0)? {
@@ -571,6 +581,7 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
             out.push_str(match &d.live { Some(l) if l.on_picture => "livewall picture\n", Some(_) => "livewall on\n", None => "livewall off\n" });
             out.push_str(&crate::mousebind::state(d));
             out.push_str(&format!("sounds {}\n", if d.display_cfg.sounds { "on" } else { "off" }));
+            out.push_str(&format!("anim_slow {}\n", if d.overlay.slowmo > 0.0 && d.overlay.slowmo < 0.5 { "on" } else { "off" }));
             for m in b.monitors(d) {
                 out.push_str(&format!(
                     "mon {} {} {} {} {} {} {} {} {} {} {} {}\n",

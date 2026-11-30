@@ -52,6 +52,8 @@ pub struct DisplayConfig {
     pub taskbar_keep_desktop: bool,
     /// The system's sounds (chime.rs): start-up and notifications.
     pub sounds: bool,
+    /// Every animation ten times slower (to look at them frame by frame).
+    pub anim_slow: bool,
 }
 
 /// Calibration mode state (Параметры → Мониторы → Калибровка).
@@ -89,6 +91,7 @@ pub fn load_config() -> DisplayConfig {
         taskbar_autohide: false,
         taskbar_keep_desktop: true,
         sounds: true,
+        anim_slow: false,
     };
     let Ok(text) = std::fs::read_to_string(config_path()) else { return c };
     for line in text.lines() {
@@ -121,6 +124,7 @@ pub fn load_config() -> DisplayConfig {
             ["taskbar_autohide", v] => c.taskbar_autohide = *v == "on",
             ["taskbar_keep_desktop", v] => c.taskbar_keep_desktop = *v == "on",
             ["sounds", v] => c.sounds = *v != "off",
+            ["anim_slow", v] => c.anim_slow = *v == "on",
             ["project", p] => c.project = crate::monitors::Project::from_key(p).unwrap_or_default(),
             ["glass_blur", v] => c.glass_blur = v.parse().unwrap_or(crate::glass::FROST).clamp(0.0, crate::glass::MAX_BLUR),
             // A glass place's dim, blur and edge (look.rs).
@@ -187,6 +191,7 @@ pub fn save_config(d: &Desk) -> std::io::Result<String> {
     s.push_str(&format!("taskbar {}\n", if d.display_cfg.taskbar_all { "all" } else { "main" }));
     s.push_str(&format!("taskbar_autohide {}\n", if d.display_cfg.taskbar_autohide { "on" } else { "off" }));
     s.push_str(&format!("sounds {}\n", if d.display_cfg.sounds { "on" } else { "off" }));
+    s.push_str(&format!("anim_slow {}\n", if d.display_cfg.anim_slow { "on" } else { "off" }));
     s.push_str(&format!("taskbar_keep_desktop {}\n", if d.display_cfg.taskbar_keep_desktop { "on" } else { "off" }));
     let mut mons: Vec<_> = d.display_cfg.mons.iter().collect();
     mons.sort_by(|a, b| a.0.cmp(b.0));

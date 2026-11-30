@@ -335,6 +335,9 @@ fn main() {
     xwm::init(&mut d);
     tray::init(&mut d);
     chime::set_enabled(d.display_cfg.sounds);
+    if d.display_cfg.anim_slow {
+        d.overlay.slowmo = 0.1;
+    }
     if std::env::var("RESC_BOOT").map_or(true, |v| v != "0") {
         boot::start(&mut d, spawn.len());
     }

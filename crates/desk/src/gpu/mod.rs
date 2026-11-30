@@ -292,6 +292,12 @@ pub struct Gpu {
     surfs: HashMap<SKey, Tex>,
     /// Closed windows' last pictures (life.rs `holds`): their surfaces are gone.
     ghost_tex: HashMap<SKey, Tex>,
+    /// Of those, the ones that were a client's dma-buf (kept imported after the client let
+    /// it go): what of them showed (uv), and that they are foreign images.
+    ghost_dma: HashMap<SKey, [f32; 4]>,
+    /// The dma-buf each surface showed last (its import's key) and what of it (uv): a closing
+    /// window goes with that picture.
+    last_dma: HashMap<SKey, (usize, [f32; 4])>,
     /// Upload buffers for this frame's texture data, each with how much of it is taken.
     arena: Vec<(Buffer, u64)>,
     family: u32,
@@ -829,6 +835,8 @@ impl Gpu {
             outs: Vec::new(),
             surfs: HashMap::new(),
             ghost_tex: HashMap::new(),
+            ghost_dma: HashMap::new(),
+            last_dma: HashMap::new(),
             arena: Vec::new(),
             family,
             dma_formats: if dma.is_some() { dma_formats } else { Vec::new() },
@@ -1273,13 +1281,44 @@ impl Gpu {
             if let Some(t) = self.ghost_tex.remove(&k) {
                 self.free_tex(&t);
             }
+            self.ghost_dma.remove(&k);
         }
         let dead: Vec<usize> = self.imports.iter().filter(|(_, i)| i.buf.strong_count() == 0).map(|(k, _)| *k).collect();
         for k in dead {
             if let Some(i) = self.imports.remove(&k) {
-                self.free_import(&i);
+                // The last picture of a closing window: kept (the memory stays imported) for
+                // as long as it goes away.
+                let held = self.last_dma.iter().find(|(sk, (key, _))| *key == k && crate::life::holds(d, **sk) && !self.ghost_tex.contains_key(sk)).map(|(sk, (_, uv))| (*sk, *uv));
+                match held {
+                    Some((sk, uv)) => {
+                        if i.sem != 0 {
+                            (self.f.vkDestroySemaphore)(self.dev, i.sem, std::ptr::null());
+                        }
+                        self.ghost_tex.insert(sk, i.tex);
+                        self.ghost_dma.insert(sk, uv);
+                    }
+                    None => self.free_import(&i),
+                }
             }
         }
+        self.last_dma.retain(|sk, _| d.surfaces.get(*sk).is_some_and(|s| !s.destroyed) || crate::life::holds(d, *sk));
+    }
+
+    /// A closed window's surface's last picture: its texture, or its last dma-buf (kept, or
+    /// still the client's): the set, what of it showed, and the image when it is a dma-buf.
+    fn ghost_pic(&self, sk: SKey) -> Option<(H, [f32; 4], Option<H>)> {
+        if let Some(t) = self.ghost_tex.get(&sk).filter(|t| !t.fresh) {
+            return Some(match self.ghost_dma.get(&sk) {
+                Some(uv) => (t.set, *uv, Some(t.img.img)),
+                None => (t.set, [0.0, 0.0, 1.0, 1.0], None),
+            });
+        }
+        if let Some(t) = self.surfs.get(&sk).filter(|t| !t.fresh) {
+            return Some((t.set, [0.0, 0.0, 1.0, 1.0], None));
+        }
+        let (key, uv) = self.last_dma.get(&sk)?;
+        let i = self.imports.get(key)?;
+        Some((i.tex.set, *uv, Some(i.tex.img.img)))
     }
 
     unsafe fn free_import(&self, i: &Import) {
@@ -1907,8 +1946,12 @@ impl Gpu {
             }
             let round = p.clip_px(xf);
             for (sk, r) in &g.surfs {
-                if let Some(t) = self.ghost_tex.get(sk).or_else(|| self.surfs.get(sk)).filter(|t| !t.fresh) {
-                    draws.push(Draw::Tex { set: t.set, dst: p.map_px(xf, *r), uv: [0.0, 0.0, 1.0, 1.0], round, alpha: p.look.img_a });
+                if let Some((set, uv, dma)) = self.ghost_pic(*sk) {
+                    // (A client's dma-buf: ours to read for this frame, as when it was alive.)
+                    if let Some(img) = dma.filter(|img| !dmas.iter().any(|(i, _)| i == img)) {
+                        dmas.push((img, false));
+                    }
+                    draws.push(Draw::Tex { set, dst: p.map_px(xf, *r), uv, round, alpha: p.look.img_a });
                 }
             }
         }
@@ -2168,7 +2211,9 @@ impl Gpu {
                     let (tw, th) = (tw as f32, th as f32);
                     let (v0, v1) = (src.y as f32 / th, src.y1() as f32 / th);
                     let (v0, v1) = if flip { (1.0 - v0, 1.0 - v1) } else { (v0, v1) };
-                    Ok(Some(Draw::Tex { set, dst, uv: [src.x as f32 / tw, v0, src.x1() as f32 / tw, v1], round, alpha }))
+                    let uv = [src.x as f32 / tw, v0, src.x1() as f32 / tw, v1];
+                    self.last_dma.insert(sk, (Rc::as_ptr(&b) as usize, uv));
+                    Ok(Some(Draw::Tex { set, dst, uv, round, alpha }))
                 }
                 Ok(None) => Ok(None),
                 // A buffer the driver refuses: not drawn (the client can tell nothing).
