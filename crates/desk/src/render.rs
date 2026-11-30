@@ -499,7 +499,7 @@ fn build_scene_m(d: &Desk, oi: usize, morphs: bool) -> Vec<Item> {
         let w = &d.windows[wk];
         let Some(frame) = wm::frame_rect(d, wk) else { continue };
         if w.tile != Tile::Fullscreen {
-            if (w.ssd || crate::look::glass_under(&w.app_id)) && w.tile == Tile::Floating {
+            if shell::dressed(w) && w.tile == Tile::Floating {
                 items.push(Item::new(frame.inflate(shell::SHADOW), None, Elem::Shadow(wk)));
             }
             if w.ssd {
@@ -840,11 +840,11 @@ pub fn draw_frame(d: &Desk, wk: WKey, xf: Xf, cv: &mut Canvas) {
     let all = cv.bounds();
     cv.clear(all);
     let w = &d.windows[wk];
-    if (w.ssd || crate::look::glass_under(&w.app_id)) && w.tile == Tile::Floating {
+    if shell::dressed(w) && w.tile == Tile::Floating {
         shell::draw_shadow(d, wk, xf, cv, all);
     }
     if w.ssd {
-        shell::draw_deco(d, wk, xf, cv, all, crate::glass::frosted());
+        shell::draw_deco(d, wk, xf, cv, all, crate::glass::frosted() && crate::look::glass_on(&w.app_id, w.ssd));
     }
 }
 
@@ -853,7 +853,7 @@ pub fn draw_frame(d: &Desk, wk: WKey, xf: Xf, cv: &mut Canvas) {
 pub fn frame_extent(d: &Desk, wk: WKey) -> Option<Rect> {
     let w = d.windows.get(wk)?;
     let f = wm::frame_rect(d, wk)?;
-    Some(if (w.ssd || crate::look::glass_under(&w.app_id)) && w.tile == Tile::Floating { f.inflate(shell::SHADOW) } else { f })
+    Some(if shell::dressed(w) && w.tile == Tile::Floating { f.inflate(shell::SHADOW) } else { f })
 }
 
 /// Glass blurs its surroundings: any damage touching a glass panel grows to the

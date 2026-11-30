@@ -124,6 +124,12 @@ pub fn load_config() -> DisplayConfig {
             ["project", p] => c.project = crate::monitors::Project::from_key(p).unwrap_or_default(),
             ["glass_blur", v] => c.glass_blur = v.parse().unwrap_or(crate::glass::FROST).clamp(0.0, crate::glass::MAX_BLUR),
             // A glass place's dim, blur and edge (look.rs).
+            // One app's window (look.rs AppWin): APP_ID on|off RADIUS.
+            ["glass_window", id, on, radius] => {
+                if let Ok(radius) = radius.parse() {
+                    crate::look::set_app_win(id, Some(crate::look::AppWin { on: *on == "on", radius }));
+                }
+            }
             ["glass_place", k, dim, blur, bezel] => {
                 if let (Ok(dim), Ok(blur), Ok(bezel)) = (dim.parse(), blur.parse(), bezel.parse()) {
                     crate::look::set_glass_key(k, crate::look::Glass { dim, blur, bezel });
@@ -168,6 +174,9 @@ pub fn save_config(d: &Desk) -> std::io::Result<String> {
     }
     for (a, g) in crate::look::app_glasses() {
         s.push_str(&format!("glass_place app:{a} {} {} {}\n", g.dim, g.blur, g.bezel));
+    }
+    for (a, w) in crate::look::app_wins() {
+        s.push_str(&format!("glass_window {a} {} {}\n", if w.on { "on" } else { "off" }, w.radius));
     }
     s.push_str(&format!("anim_launch {}\n", d.display_cfg.anim_launch));
     s.push_str(&format!("anim_close {}\n", d.display_cfg.anim_close));

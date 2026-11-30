@@ -68,8 +68,66 @@ impl Place {
 
 /// Programs that draw no frame of their own and are see-through on purpose (Liquify): the
 /// desk puts the glass of «Окна» under all of such a window, rounded like a framed one.
+/// (Unless «Стекло» → «Отдельное приложение» says otherwise for it: `glass_on`.)
 pub fn glass_under(app_id: &str) -> bool {
     matches!(app_id, "liquify")
+}
+
+// ------------------------------------------------------------------ one app's window
+
+/// The corners of a floating window, CSS px (shell.rs RADIUS), and the most an app may get.
+pub const WIN_RADIUS: f32 = 12.0;
+pub const MAX_RADIUS: f32 = 32.0;
+
+/// One program's window as «Стекло» → «Отдельное приложение» sets it (by app id): whether
+/// the desk puts glass under all of it — a frameless one too, then rounded and shadowed like
+/// a framed one; seen where the program is see-through — and its corners. Its glass's look
+/// is its place `app:ID` (`glass_of_app`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct AppWin {
+    pub on: bool,
+    pub radius: f32,
+}
+
+static WINS: std::sync::Mutex<Vec<(String, AppWin)>> = std::sync::Mutex::new(Vec::new());
+
+/// The app's window as set (None: as by default).
+pub fn app_win(app_id: &str) -> Option<AppWin> {
+    WINS.lock().ok()?.iter().find(|(k, _)| k == app_id).map(|(_, w)| *w)
+}
+
+/// What it has now (`ssd`: it wears our frame).
+pub fn app_win_or_default(app_id: &str, ssd: bool) -> AppWin {
+    app_win(app_id).unwrap_or(AppWin { on: ssd || glass_under(app_id), radius: WIN_RADIUS })
+}
+
+/// Sets the app's window (None: back to the defaults).
+pub fn set_app_win(app_id: &str, w: Option<AppWin>) {
+    let Ok(mut v) = WINS.lock() else { return };
+    v.retain(|(k, _)| k != app_id);
+    if let Some(w) = w {
+        v.push((app_id.to_string(), AppWin { on: w.on, radius: w.radius.clamp(0.0, MAX_RADIUS) }));
+    }
+}
+
+/// Every app whose window was set.
+pub fn app_wins() -> Vec<(String, AppWin)> {
+    WINS.lock().map(|v| v.clone()).unwrap_or_default()
+}
+
+/// Whether glass goes under all of the window (`ssd`: it wears our frame).
+pub fn glass_on(app_id: &str, ssd: bool) -> bool {
+    app_win(app_id).map_or(ssd || glass_under(app_id), |w| w.on)
+}
+
+/// The corners of its window when it floats, CSS px.
+pub fn window_radius(app_id: &str) -> f32 {
+    app_win(app_id).map_or(WIN_RADIUS, |w| w.radius)
+}
+
+/// What of it changes how its frame is drawn (the frame's cache key).
+pub fn app_sig(app_id: &str) -> String {
+    app_win(app_id).map_or(String::new(), |w| format!("{}|{}", w.on, w.radius))
 }
 
 /// One place's glass.

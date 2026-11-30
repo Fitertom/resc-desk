@@ -140,6 +140,8 @@ enum Sw {
     /// The live wallpaper «Частицы», and over the picture.
     Live,
     LivePic,
+    /// «Стекло» → «Отдельное приложение»: glass under all of the chosen app's window.
+    AppGlass,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -154,6 +156,8 @@ enum Sl {
     PDim,
     PBlur,
     PBezel,
+    /// The chosen app's window corners.
+    PRadius,
 }
 
 /// A choice of one among a few (life.rs: how programs start and windows close).
@@ -176,9 +180,11 @@ enum Ch {
     MAct,
     /// «Обои»: all the monitors, or which one gets a picture of its own.
     WallMon,
+    /// «Стекло»: the app whose glass the cards below set, a list that drops down.
+    App,
 }
 
-const ALL_CH: [Ch; 12] = [Ch::Launch, Ch::Close, Ch::Place, Ch::Project, Ch::Mon, Ch::Res, Ch::Hz, Ch::Rot, Ch::MBtn, Ch::MLayer, Ch::MAct, Ch::WallMon];
+const ALL_CH: [Ch; 13] = [Ch::Launch, Ch::Close, Ch::Place, Ch::Project, Ch::Mon, Ch::Res, Ch::Hz, Ch::Rot, Ch::MBtn, Ch::MLayer, Ch::MAct, Ch::WallMon, Ch::App];
 
 const ROTATIONS: [&str; 4] = ["Без поворота", "90° — портрет", "180° — вверх ногами", "270° — портрет, наоборот"];
 
@@ -203,6 +209,8 @@ enum Btn {
     WallAll,
     /// «О системе»: check for, install, or start the new version (update.rs).
     Update,
+    /// «Стекло» → «Отдельное приложение»: back to the defaults.
+    AppReset,
 }
 
 /// Where the update is (update.rs runs on a thread of its own).
@@ -286,6 +294,8 @@ struct Model {
     /// Each glass place: its key (look.rs PLACES, then `app:ID` of programs with glass of
     /// their own), its name, its dim, blur and edge.
     places: Vec<(String, String, [f32; 3])>,
+    /// «Стекло» → «Отдельное приложение»: every open program and those set apart (`appwin`).
+    wins: Vec<WinRow>,
     renderer: String,
     session: String,
     outputs: Vec<Out>,
@@ -303,6 +313,20 @@ struct Model {
     sounds: bool,
     error: Option<String>,
 }
+
+/// One program's window (`state`: «appwin»): its id, whether it was set apart, glass under all
+/// of it, its corners, its name.
+#[derive(Clone, Default)]
+struct WinRow {
+    id: String,
+    own: bool,
+    on: bool,
+    radius: f32,
+    name: String,
+}
+
+/// «Где»: the desk's own places (look.rs PLACES), then «Отдельное приложение».
+const FIXED_PLACES: usize = 5;
 
 fn fetch() -> Model {
     let mut m = Model { max_blur: 40.0, max_bezel: 48.0, ui_scale: 1.0, project: 2, ..Default::default() };
@@ -331,6 +355,13 @@ fn fetch() -> Model {
                 m.max_bezel = (f(2) as f32).max(1.0);
             }
             "ui_scale" => m.ui_scale = f(0),
+            "appwin" if n.len() >= 4 => m.wins.push(WinRow {
+                id: n[0].to_string(),
+                own: n[1] == "1",
+                on: n[2] == "1",
+                radius: f(3) as f32,
+                name: if n.len() > 4 { n[4..].join(" ") } else { n[0].to_string() },
+            }),
             "place" if n.len() >= 4 => {
                 let v = [f(1) as f32, f(2) as f32, f(3) as f32];
                 match m.places.iter_mut().find(|p| p.0 == n[0]) {
@@ -492,11 +523,16 @@ struct App {
     /// The chosen output (0) and input (1) device, flowing between rows.
     devs: [Option<Drop>; 2],
     /// The chosen option of each `Ch`, flowing between rows.
-    chs: [Option<Drop>; 12],
+    chs: [Option<Drop>; 13],
     /// «Обои»: 0 all the monitors, else the monitor (`m.mons[i - 1]`) whose own picture the tiles set.
     wall_mon: usize,
     /// The glass place the «Стекло» page sets.
     place: usize,
+    /// «Где» is «Отдельное приложение»: the app (its id) the cards set, and whether its list
+    /// is dropped down.
+    app_mode: bool,
+    app_sel: String,
+    app_open: bool,
     /// «Мышь»: the button and the layer the action list sets.
     mbtn: usize,
     mlayer: usize,
@@ -790,7 +826,11 @@ impl App {
         match ch {
             Ch::Launch => self.m.anim_launch,
             Ch::Close => self.m.anim_close,
-            Ch::Place => self.place,
+            Ch::Place => match self.app_index().filter(|_| self.app_mode) {
+                Some(a) => FIXED_PLACES + a,
+                None => self.place.min(FIXED_PLACES - 1),
+            },
+            Ch::App => self.app_index().unwrap_or(0),
             Ch::Project => self.m.project,
             Ch::Mon => self.m.mons.iter().position(|m| m.name == self.mon).unwrap_or(0),
             Ch::Res => mon.and_then(|m| self.sizes().iter().position(|s| *s == (m.w, m.h))).unwrap_or(0),
@@ -906,7 +946,9 @@ impl App {
         match ch {
             Ch::Launch => st(&["Из кнопки на панели задач", "Из значка, по которому кликнули"]),
             Ch::Close => st(&["Втягивается в кнопку, кнопка лопается", "Сжимается в каплю и испаряется", "Втягивается в ✕"]),
-            Ch::Place => self.m.places.iter().map(|p| p.1.clone()).collect(),
+            // The desk's places, then every program (a list that drops down).
+            Ch::Place => self.m.places.iter().take(FIXED_PLACES).map(|p| p.1.clone()).chain(self.opts(Ch::App)).collect(),
+            Ch::App => self.m.wins.iter().map(|w| format!("{}{}", w.name, if w.own || self.app_key_idx(&w.id).is_some() { "  ·  настроено" } else { "" })).collect(),
             Ch::Project => crate::monitors::PROJECTS.iter().map(|p| p.name().to_string()).collect(),
             Ch::Mon => self
                 .m
@@ -1033,20 +1075,93 @@ impl App {
 
     /// The chosen glass place's value `i` (0 dim, 1 blur, 2 edge), the dragged one live.
     fn pval(&self, i: usize) -> f32 {
-        let sl = [Sl::PDim, Sl::PBlur, Sl::PBezel][i];
+        let sl = [Sl::PDim, Sl::PBlur, Sl::PBezel, Sl::PRadius][i];
         if self.drag == Some(sl) {
             self.drag_val as f32
         } else {
-            self.m.places.get(self.place).map_or(0.0, |p| p.2[i])
+            self.pstored(i)
+        }
+    }
+
+    /// The chosen place's (or app's) value `i` (0 dim, 1 blur, 2 edge, 3 corners) as the
+    /// compositor has it.
+    fn pstored(&self, i: usize) -> f32 {
+        if self.app_mode {
+            let Some(a) = self.app_index() else { return 0.0 };
+            if i == 3 {
+                return self.m.wins[a].radius;
+            }
+            return self.app_vals(a)[i];
+        }
+        self.m.places.get(self.place).and_then(|p| p.2.get(i).copied()).unwrap_or(0.0)
+    }
+
+    /// The chosen app's row in `m.wins`: the one picked, else the first.
+    fn app_index(&self) -> Option<usize> {
+        if self.m.wins.is_empty() {
+            return None;
+        }
+        Some(self.m.wins.iter().position(|w| w.id == self.app_sel).unwrap_or(0))
+    }
+
+    /// App `id`'s own glass place (`app:ID`) in `m.places`, if it has one.
+    fn app_key_idx(&self, id: &str) -> Option<usize> {
+        self.m.places.iter().position(|p| p.0.strip_prefix("app:") == Some(id))
+    }
+
+    /// The glass of app `a` (`m.wins`): its own place's, else «Окна»'s.
+    fn app_vals(&self, a: usize) -> [f32; 3] {
+        let id = &self.m.wins[a].id;
+        match self.app_key_idx(id) {
+            Some(i) => self.m.places[i].2,
+            None => self.m.places.get(FIXED_PLACES - 1).map_or([0.62, 70.0, 8.0], |p| p.2),
         }
     }
 
     /// Tells the compositor the chosen place's glass, `i` being `v` now.
     fn send_place(&mut self, i: usize, v: f32) {
+        if self.app_mode {
+            let Some(a) = self.app_index() else { return };
+            if i == 3 {
+                self.m.wins[a].radius = v;
+                self.m.wins[a].own = true;
+                self.send_win(a);
+                return;
+            }
+            let id = self.m.wins[a].id.clone();
+            let mut vals = self.app_vals(a);
+            vals[i] = v;
+            match self.app_key_idx(&id) {
+                Some(k) => self.m.places[k].2 = vals,
+                None => self.m.places.push((format!("app:{id}"), self.m.wins[a].name.clone(), vals)),
+            }
+            let [dim, blur, bezel] = vals;
+            send(&format!("glass-place app:{id} {dim} {blur} {bezel}"));
+            return;
+        }
         let Some(p) = self.m.places.get_mut(self.place) else { return };
+        if i >= 3 {
+            return;
+        }
         p.2[i] = v;
         let [dim, blur, bezel] = p.2;
         send(&format!("glass-place {} {dim} {blur} {bezel}", p.0));
+    }
+
+    /// Tells the compositor app `a`'s window as the page has it.
+    fn send_win(&self, a: usize) {
+        let w = &self.m.wins[a];
+        send(&format!("glass-window {} {} {}", w.id, if w.on { "on" } else { "off" }, w.radius));
+    }
+
+    /// The rows of `ch` shown now (indices into `opts`): «Приложение» shows only the chosen
+    /// one until it is dropped down.
+    fn shown(&self, ch: Ch) -> Vec<usize> {
+        let n = self.opts(ch).len();
+        if matches!(ch, Ch::Place | Ch::App) && !self.app_open {
+            return if n == 0 { Vec::new() } else { vec![self.choice(ch).min(n - 1)] };
+        }
+        (0..n).collect()
     }
 
     fn devices(&self, input: bool) -> &[crate::pulse::Device] {
@@ -1085,6 +1200,7 @@ impl App {
             Sl::PDim => self.pval(0) / crate::look::MAX_DIM,
             Sl::PBlur => self.pval(1) / crate::look::MAX_BLUR,
             Sl::PBezel => self.pval(2) / crate::look::MAX_BEZEL,
+            Sl::PRadius => self.pval(3) / crate::look::MAX_RADIUS,
         }
         .clamp(0.0, 1.0)
     }
@@ -1097,13 +1213,15 @@ impl App {
         for (sw, v) in [(Sw::Primary, mon.primary), (Sw::MonOn, mon.on), (Sw::Vrr, mon.vrr), (Sw::Hdr, mon.hdr), (Sw::TbAll, self.m.taskbar_all), (Sw::TbAuto, self.m.taskbar_autohide), (Sw::TbDesk, self.m.taskbar_keep_desktop), (Sw::Live, self.m.live), (Sw::LivePic, self.m.live_pic), (Sw::Sounds, self.m.sounds)] {
             self.anims.drive(AK::Switch(sw), on(v), SPR_SWITCH);
         }
+        let app_on = self.app_index().map_or(false, |a| self.m.wins[a].on);
+        self.anims.drive(AK::Switch(Sw::AppGlass), on(app_on), SPR_SWITCH);
         let bt_on = self.bt.as_ref().map_or(false, |b| b.state.powered);
         self.anims.drive(AK::Switch(Sw::BtPower), on(bt_on), SPR_SWITCH);
         for (sw, input) in [(Sw::OutMute, false), (Sw::InMute, true)] {
             let muted = self.sound_dev(input).map_or(false, |d| d.mute);
             self.anims.drive(AK::Switch(sw), on(muted), SPR_SWITCH);
         }
-        for sl in [Sl::Blur, Sl::Bezel, Sl::WinBezel, Sl::UiScale, Sl::OutVol, Sl::InVol, Sl::PDim, Sl::PBlur, Sl::PBezel] {
+        for sl in [Sl::Blur, Sl::Bezel, Sl::WinBezel, Sl::UiScale, Sl::OutVol, Sl::InVol, Sl::PDim, Sl::PBlur, Sl::PBezel, Sl::PRadius] {
             let k = self.slider_k(sl);
             self.anims.drive(AK::Slider(sl), k, if self.drag == Some(sl) { SPR_DRAG } else { SPR_SLIDE });
         }
@@ -1119,11 +1237,12 @@ impl App {
         let under = |r: Rect, ptr: Option<(f64, f64)>| ptr.map_or(false, |(x, y)| r.contains(x, y) && l.view.contains(x, y));
         for ch in ALL_CH {
             let Some(row) = l.rows.iter().find(|r| r.ctl == Ctl::Choice(ch)) else { continue };
-            let hots: Vec<bool> = (0..self.opts(ch).len()).map(|i| under(dev_rect(row.at, i), self.ptr)).collect();
+            let hots: Vec<bool> = (0..self.shown(ch).len()).map(|i| under(dev_rect(row.at, i), self.ptr)).collect();
             for (i, hot) in hots.into_iter().enumerate() {
                 self.anims.drive(AK::ChHot(ch, i), on(hot), SPR_HOVER);
             }
-            let cur = self.choice(ch) as f32;
+            let sel = self.choice(ch);
+            let cur = self.shown(ch).iter().position(|&i| i == sel).unwrap_or(0) as f32;
             match self.chs[ch.idx()].as_mut() {
                 Some(d) if d.left.target != cur => d.go(cur),
                 Some(_) => {}
@@ -1229,9 +1348,18 @@ impl App {
                 v.push((
                     "Где".into(),
                     String::new(),
-                    "У каждого места со стеклом свои затемнение, размытие и край. Меню, панель задач и «Пуск» — на странице «Оформление»".into(),
+                    "У каждого места со стеклом свои затемнение, размытие и край: места рабочего стола и любая открытая программа (и те, кому уже настроено). Меню, панель задач и «Пуск» — на странице «Оформление»".into(),
                     Ctl::Choice(Ch::Place),
                 ));
+                let app = if self.app_mode { self.app_index().map(|a| self.m.wins[a].clone()) } else { None };
+                if self.app_mode {
+                    v.push((
+                        "Стекло под окном".into(),
+                        String::new(),
+                        "Стекло под всем окном, со скруглёнными углами и тенью, даже без нашей рамки. Видно там, где программа прозрачная".into(),
+                        Ctl::Switch(Sw::AppGlass),
+                    ));
+                }
                 v.push((
                     "Затемнение".into(),
                     format!("{:.0} %", self.pval(0) * 100.0),
@@ -1245,6 +1373,12 @@ impl App {
                     "Ширина полосы вдоль края, где стекло скругляется и преломляет: чем шире, тем сильнее линза".into(),
                     Ctl::Slider(Sl::PBezel),
                 ));
+                if let Some(a) = app {
+                    v.push(("Скругление углов".into(), format!("{:.0}px", self.pval(3)), "Радиус углов окна, когда оно не развёрнуто и не прижато к краю".into(), Ctl::Slider(Sl::PRadius)));
+                    if a.own || self.app_key_idx(&a.id).is_some() {
+                        v.push(("Как у остальных окон".into(), String::new(), "Вернуть этому приложению обычное стекло и углы".into(), Ctl::Button(Btn::AppReset, "Сбросить")));
+                    }
+                }
             }
             Page::Displays => {
                 v.push((
@@ -1540,7 +1674,7 @@ impl App {
                 }
                 Ctl::Devices(input) => h += self.devices(input).len().max(1) as i32 * DEV_ROW - 6,
                 Ctl::Bt(others) => h += (self.bt_devs(others).len() as i32 * DEV_ROW - 6).max(0),
-                Ctl::Choice(ch) => h += self.opts(ch).len() as i32 * DEV_ROW - 6,
+                Ctl::Choice(ch) => h += self.shown(ch).len() as i32 * DEV_ROW - 6,
                 Ctl::Plane => h += PLANE_H,
                 Ctl::Edit => h += EDIT_H,
                 Ctl::MousePic => h += PIC_H,
@@ -1610,11 +1744,12 @@ impl App {
                 let step = crate::glass::BEZEL_STEP as f64;
                 (k * crate::look::MAX_BEZEL as f64 / step).round() * step
             }
+            Sl::PRadius => (k * crate::look::MAX_RADIUS as f64).round(),
         };
         // Glass follows the slider at once.
-        if let Some(i) = [Sl::PDim, Sl::PBlur, Sl::PBezel].iter().position(|s| *s == sl) {
+        if let Some(i) = [Sl::PDim, Sl::PBlur, Sl::PBezel, Sl::PRadius].iter().position(|s| *s == sl) {
             let v = self.drag_val as f32;
-            if self.m.places.get(self.place).is_some_and(|p| (p.2[i] - v).abs() > 1e-4) {
+            if (self.pstored(i) - v).abs() > 1e-4 {
                 self.send_place(i, v);
             }
         }
@@ -1685,6 +1820,45 @@ impl App {
                     self.sound_op(|p, _| p.set_mute(&dev, input, !dev.mute));
                 }
             }
+            Ctl::Choice(Ch::Place) => {
+                let shown = self.shown(Ch::Place);
+                let r = ((y - row.at.y as f64) / DEV_ROW as f64).floor();
+                if r >= 0.0 && (r as usize) < shown.len() {
+                    if self.app_open {
+                        let i = shown[r as usize];
+                        self.app_mode = i >= FIXED_PLACES;
+                        if self.app_mode {
+                            if let Some(w) = self.m.wins.get(i - FIXED_PLACES) {
+                                self.app_sel = w.id.clone();
+                            }
+                        } else {
+                            self.place = i;
+                        }
+                        self.app_open = false;
+                    } else {
+                        self.app_open = true;
+                    }
+                    // (The rows below move: the selection starts again where it is now.)
+                    self.chs[Ch::Place.idx()] = None;
+                }
+            }
+            Ctl::Switch(Sw::AppGlass) => {
+                if let Some(a) = self.app_index() {
+                    self.m.wins[a].on = !self.m.wins[a].on;
+                    self.m.wins[a].own = true;
+                    self.send_win(a);
+                }
+            }
+            Ctl::Button(Btn::AppReset, _) if row.at.contains(x, y) => {
+                if let Some(a) = self.app_index() {
+                    let id = self.m.wins[a].id.clone();
+                    send(&format!("glass-window {id} reset"));
+                    if self.app_key_idx(&id).is_some() {
+                        send(&format!("glass-place app:{id} reset"));
+                    }
+                    self.refresh();
+                }
+            }
             Ctl::Choice(ch) => {
                 let i = ((y - row.at.y as f64) / DEV_ROW as f64).floor();
                 if i >= 0.0 && (i as usize) < self.opts(ch).len() {
@@ -1692,7 +1866,13 @@ impl App {
                     match ch {
                         Ch::Launch => self.m.anim_launch = i,
                         Ch::Close => self.m.anim_close = i,
-                        Ch::Place => self.place = i,
+                        Ch::Place => {
+                            self.app_mode = i >= FIXED_PLACES;
+                            if !self.app_mode {
+                                self.place = i;
+                            }
+                        }
+                        Ch::App => {}
                         Ch::MBtn => self.mbtn = i,
                         Ch::MLayer => self.mlayer = i,
                         Ch::MAct => {
@@ -1883,7 +2063,7 @@ impl App {
                 }
             }
             Some(Sl::OutVol | Sl::InVol) => self.sound_refresh(),
-            Some(Sl::PDim | Sl::PBlur | Sl::PBezel) => {}
+            Some(Sl::PDim | Sl::PBlur | Sl::PBezel | Sl::PRadius) => {}
             Some(Sl::UiScale) => {
                 if (self.drag_val - self.m.ui_scale).abs() > 1e-9 {
                     self.m.ui_scale = self.drag_val;
@@ -1965,9 +2145,12 @@ pub fn run(args: &[String]) -> i32 {
         anims: Anims::default(),
         nav: Drop::at(PAGES.iter().position(|p| p.0 == page).unwrap_or(0) as f32),
         devs: [None, None],
-        chs: [None; 12],
+        chs: [None; 13],
         wall_mon: 0,
         place: 0,
+        app_mode: false,
+        app_sel: String::new(),
+        app_open: false,
         mbtn: 0,
         mlayer: 0,
         medit: Default::default(),
@@ -2404,7 +2587,8 @@ fn draw_page(app: &App, cv: &mut Canvas, l: &Layout) {
                 switch(cv, vclip, xf, row.at.x as f32, row.at.y as f32, sp.value, sp.velocity);
             }
             Ctl::Choice(ch) => {
-                let opts = app.opts(ch);
+                let all = app.opts(ch);
+                let opts: Vec<String> = app.shown(ch).iter().map(|&i| all[i].clone()).collect();
                 for i in 0..opts.len() {
                     let hot = app.anims.get(AK::ChHot(ch, i));
                     if hot > 0.01 {
@@ -2432,6 +2616,16 @@ fn draw_page(app: &App, cv: &mut Canvas, l: &Layout) {
                     }
                     let name = crate::shell::ellipsize(name, 13.5, font::W::Semi, r.w - 60);
                     font::draw_text_w(cv, vclip, xf, r.x + 38, r.y + 23, &name, 13.5, text_color(0.8 + 0.2 * c), r.w - 60, font::W::Semi);
+                }
+                // A list that drops down: its arrow on the first row.
+                if matches!(ch, Ch::Place | Ch::App) && !opts.is_empty() {
+                    let r = dev_rect(row.at, 0);
+                    let (cx, cy) = (r.x1() as f32 - 22.0, r.y as f32 + r.h as f32 / 2.0);
+                    let d = if app.app_open { -3.0 } else { 3.0 };
+                    let p = |x: f32, y: f32| crate::shell::phys(xf, x, y);
+                    let w = 1.6 * xf.scale as f32;
+                    cv.line(vclip, p(cx - 5.0, cy - d * 0.5), p(cx, cy + d * 0.5), w, text_color(0.7));
+                    cv.line(vclip, p(cx, cy + d * 0.5), p(cx + 5.0, cy - d * 0.5), w, text_color(0.7));
                 }
             }
             Ctl::Bt(others) => draw_bt(app, cv, vclip, xf, row.at, others),

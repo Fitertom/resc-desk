@@ -409,10 +409,14 @@ fn window_glass(d: &Desk, wk: WKey, xf: Xf, before: usize) -> Option<GlassOp> {
     if w.tile == crate::state::Tile::Fullscreen {
         return None;
     }
-    // A frameless one only when it asks for the glass under all of it and is see-through.
-    let bare = !w.ssd;
-    // (One that places its own glass (resc_glass_v1) has only that.)
-    if bare && !(crate::look::glass_under(&w.app_id) && d.surfaces.get(w.surf).is_some_and(|s| !s.is_opaque() && s.glass_obj == 0)) {
+    // Not when its app's glass is off («Стекло» → «Отдельное приложение»); a frameless one
+    // only when it is see-through too. (One that places its own glass (resc_glass_v1) has only
+    // that, unless it was given glass under all of it.)
+    if !crate::look::glass_on(&w.app_id, w.ssd) {
+        return None;
+    }
+    let own = crate::look::app_win(&w.app_id).is_some_and(|a| a.on);
+    if !w.ssd && !d.surfaces.get(w.surf).is_some_and(|s| !s.is_opaque() && (s.glass_obj == 0 || own)) {
         return None;
     }
     let f = crate::wm::frame_rect(d, wk)?;
@@ -450,7 +454,10 @@ fn mix4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
 /// window's (the deep tint, its frame's shadow and rim light; `active`: focused) to a panel's
 /// (the card) by `p.look.panel`; `hover`: the taskbar's hover drop it bridges to, in its own
 /// look (shell.rs `Lens`).
-fn drop_op(xf: Xf, p: &crate::winanim::Pose, active: bool, hover: Option<Rect>, layer: usize, before: usize) -> GlassOp {
+///
+/// `app`: the window's app id: at a window's end the drop is that window's own glass (its dim,
+/// blur and edge from «Стекло», look.rs), so it lands as the window it becomes.
+fn drop_op(xf: Xf, p: &crate::winanim::Pose, active: bool, app: &str, hover: Option<Rect>, layer: usize, before: usize) -> GlassOp {
     use crate::glass;
     let s = xf.scale as f32;
     let l = &p.look;
@@ -471,13 +478,15 @@ fn drop_op(xf: Xf, p: &crate::winanim::Pose, active: bool, hover: Option<Rect>, 
     let rim = if active { [60.0, 22.0] } else { [30.0, 14.0] };
     let look_a = [rim[0] / 255.0 * (1.0 - t), rim[1] / 255.0 * (1.0 - t), glass::HIGHLIGHT * t, glass::BORDER_A * t];
     let look_b = [0.0, 0.0, glass::HIGHLIGHT, glass::BORDER_A];
-    let bez = [glass::win_bezel() * s + (glass::bezel() - glass::win_bezel()) * s * t, glass::bezel() * s, 1.0 - t, 0.0];
+    let wg = crate::look::glass_of_app(app);
+    let bez = [wg.bezel * s + (glass::bezel() - wg.bezel) * s * t, glass::bezel() * s, 1.0 - t, 0.0];
     let mut bb = a;
     if hover.is_some() {
         bb = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
     }
     let m = 64.0 * s;
-    let tint = mix4(TINT_WINDOW, glass::TINT_DEEP, t);
+    let tint = mix4(glass::tint_at(TINT_WINDOW, wg.dim), glass::TINT_DEEP, t);
+    let sigma = if glass::frosted() { wg.blur + (glass::blur() - wg.blur) * t } else { 0.0 };
     let inst = [
         [bb[0] - m, bb[1] - m, bb[2] + m, bb[3] + m],
         a,
@@ -493,7 +502,7 @@ fn drop_op(xf: Xf, p: &crate::winanim::Pose, active: bool, hover: Option<Rect>, 
         [glass::THICKNESS * s, glass::BORDER_W * s, 0.0, 0.0],
     ];
     let rect = Rect::from_edges(bb[0].floor() as i32, bb[1].floor() as i32, bb[2].ceil() as i32, bb[3].ceil() as i32);
-    GlassOp { rect, radii: [l.r * s; 4], layer, before, tint, bezel: bez[0], panel: false, cover: [Rect::default(); 2], drop: Some(inst), sigma: glass::frost() * s, ..Default::default() }
+    GlassOp { rect, radii: [l.r * s; 4], layer, before, tint, bezel: bez[0], panel: false, cover: [Rect::default(); 2], drop: Some(inst), sigma: sigma * s, ..Default::default() }
 }
 
 /// One of «Пуск»'s drops (startanim.rs) on output `xf`, in a panel's look; `hover`: the
@@ -561,7 +570,7 @@ fn frame_key(d: &Desk, wk: WKey, xf: Xf, ext: Rect, at: Rect) -> u64 {
     let fx = q(xf.fx(ext.x as f64) - at.x as f64);
     let fy = q(xf.fy(ext.y as f64) - at.y as f64);
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!("{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}", w.tile, w.ssd, w.activated, w.title, w.app_id, hover, pressed, xf.scale.to_bits(), fx, fy, ext.w * 65536 + ext.h, crate::glass::frosted())
+    format!("{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}", w.tile, w.ssd, w.activated, w.title, w.app_id, hover, pressed, xf.scale.to_bits(), fx, fy, ext.w * 65536 + ext.h, crate::glass::frosted(), crate::look::app_sig(&w.app_id))
         .hash(&mut h);
     h.finish()
 }
@@ -1711,7 +1720,7 @@ impl Gpu {
                 if !dropped.contains(&wk) {
                     dropped.push(wk);
                     let hover = bridge(&lenses, p, &mut taken);
-                    let op = drop_op(xf, p, d.windows[wk].activated, hover, 0, draws.len());
+                    let op = drop_op(xf, p, d.windows[wk].activated, &d.windows[wk].app_id, hover, 0, draws.len());
                     zones.push((op.rect, op.cover));
                     win_ops.push(op);
                 }
@@ -1835,7 +1844,7 @@ impl Gpu {
         // picture of its surfaces.
         for (g, p) in crate::life::ghosts(d, oi) {
             let hover = bridge(&lenses, &p, &mut taken);
-            let op = drop_op(xf, &p, g.active, hover, 0, draws.len());
+            let op = drop_op(xf, &p, g.active, &g.app_id, hover, 0, draws.len());
             zones.push((op.rect, op.cover));
             win_ops.push(op);
             if p.look.img_a <= 0.0 {
@@ -1855,7 +1864,8 @@ impl Gpu {
         if let Some(c) = crate::shell::card(d).filter(|c| c.oi == oi) {
             if c.moving {
                 let hover = bridge(&lenses, &c.pose, &mut taken);
-                let op = drop_op(xf, &c.pose, true, hover, 1, 0);
+                let app = d.windows.get(c.wk).map_or("", |w| w.app_id.as_str());
+                let op = drop_op(xf, &c.pose, true, app, hover, 1, 0);
                 zones.push((op.rect, op.cover));
                 card_op = Some(op);
             }

@@ -53,7 +53,12 @@ pub const RADIUS: i32 = 12;
 
 pub fn window_radius(d: &Desk, wk: WKey) -> i32 {
     let w = &d.windows[wk];
-    if (w.ssd || crate::look::glass_under(&w.app_id)) && w.tile == Tile::Floating { RADIUS } else { 0 }
+    if dressed(w) && w.tile == Tile::Floating { crate::look::window_radius(&w.app_id).round() as i32 } else { 0 }
+}
+
+/// Wears our frame, or glass under all of it (look.rs `glass_on`): rounded and shadowed.
+pub fn dressed(w: &crate::state::Window) -> bool {
+    w.ssd || crate::look::glass_on(&w.app_id, w.ssd)
 }
 
 /// A soft shadow of the window's rounded shape, a little below it (stronger for the

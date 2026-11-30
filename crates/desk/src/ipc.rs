@@ -489,6 +489,27 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
                 ));
             }
         }
+        // glass-window APP_ID on|off RADIUS | glass-window APP_ID reset: one app's window
+        // (look.rs AppWin): glass under all of it, its corners.
+        "glass-window" => {
+            let usage = "glass-window APP_ID on|off RADIUS(px) | glass-window APP_ID reset";
+            let app = arg(0)?.to_string();
+            match rest.get(1).copied() {
+                Some("reset") => crate::look::set_app_win(&app, None),
+                Some(v @ ("on" | "off")) => {
+                    let radius = rest.get(2).and_then(|v| v.parse::<f32>().ok()).ok_or(usage)?;
+                    crate::look::set_app_win(&app, Some(crate::look::AppWin { on: v == "on", radius }));
+                }
+                _ => return Err(usage.into()),
+            }
+            // Its frames are drawn again (corners, shadow, glass or none).
+            let wks: Vec<_> = d.windows.iter().filter(|(_, w)| w.app_id == app).map(|(k, _)| k).collect();
+            for wk in wks {
+                crate::wm::damage_window(d, wk);
+            }
+            d.damage_all();
+            crate::layout::save_config(d).map_err(|e| e.to_string())?;
+        }
         // glass-place PLACE DIM BLUR BEZEL: one glass place's look (look.rs).
         "glass-place" => {
             let usage = "glass-place files|settings|calendar|timer|windows|app:ID DIM(0..1) BLUR(px) BEZEL(px) | glass-place app:ID reset";
@@ -592,6 +613,34 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
                     .map(|x| x.name.clone())
                     .unwrap_or_else(|| a.chars().take(1).flat_map(char::to_uppercase).chain(a.chars().skip(1)).collect());
                 out.push_str(&format!("place app:{a} {} {} {} {}\n", g.dim, g.blur, g.bezel, name.replace('\n', " ")));
+            }
+            // «Стекло» → «Отдельное приложение»: every open program and those set apart, with
+            // its window: appwin ID OWN(0|1) ON(0|1) RADIUS NAME.
+            let mut wins: Vec<(String, bool)> = d
+                .windows
+                .iter()
+                .map(|(_, w)| w)
+                .filter(|w| !w.app_id.is_empty() && !w.toast && !w.desktop() && !w.app_id.contains(char::is_whitespace))
+                .filter(|w| crate::look::Place::of_app(&w.app_id) == crate::look::Place::Windows)
+                .map(|w| (w.app_id.clone(), w.ssd))
+                .collect();
+            wins.extend(crate::look::app_wins().into_iter().map(|(a, _)| (a, false)));
+            wins.extend(crate::look::app_glasses().into_iter().map(|(a, _)| (a, false)));
+            let mut seen: Vec<String> = Vec::new();
+            for (a, ssd) in wins {
+                if seen.contains(&a) {
+                    continue;
+                }
+                let own = crate::look::app_win(&a).is_some();
+                let w = crate::look::app_win_or_default(&a, ssd);
+                let name = d
+                    .apps
+                    .iter()
+                    .find(|x| x.id.eq_ignore_ascii_case(&a) || x.wmclass.eq_ignore_ascii_case(&a))
+                    .map(|x| x.name.clone())
+                    .unwrap_or_else(|| a.chars().take(1).flat_map(char::to_uppercase).chain(a.chars().skip(1)).collect());
+                out.push_str(&format!("appwin {a} {} {} {} {}\n", own as u8, w.on as u8, w.radius, name.replace('\n', " ")));
+                seen.push(a);
             }
             out.push_str(&format!("ui_scale {}
 ", d.display_cfg.ui_scale));
