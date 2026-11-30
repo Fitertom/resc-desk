@@ -1855,26 +1855,41 @@ impl Gpu {
                         round = crate::wm::frame_rect(d, wk).map(|f| (f, crate::toast::RADIUS - crate::toast::RIM));
                     }
                     // Its own glass (resc_glass_v1), bottom to top, each over what is below
-                    // it by then (the panels before it too), right under its content.
-                    if pose.is_none() {
-                        if let Some(sf) = d.surfaces.get(sk).filter(|s| !s.glass.is_empty() && s.buffer.is_some()) {
+                    // it by then (the panels before it too), right under its content. Moving
+                    // (opening, minimizing, the preview), it goes with the content, stretched as
+                    // it is; surfacing, the picture on top keeps it inside its front.
+                    {
+                        let sc = xf.scale as f32;
+                        // Where the content is drawn now, and how much it is stretched.
+                        let (full, cut) = match &pose {
+                            Some(p) => {
+                                let c = p.clip_px(xf);
+                                (p.map_px(xf, r), Some(Rect::new(c[0] as i32, c[1] as i32, c[2].ceil() as i32, c[3].ceil() as i32)))
+                            }
+                            None => (xf.r(r), front.filter(|f| Some(f.wk) == win).map(|f| xf.r(f.rect))),
+                        };
+                        let stretch = ((full.w as f32 / (r.w as f32 * sc).max(1.0)).min(full.h as f32 / (r.h as f32 * sc).max(1.0))).max(0.0);
+                        if let Some(sf) = d.surfaces.get(sk).filter(|s| !s.glass.is_empty() && s.buffer.is_some() && stretch > 0.05) {
                             let g = crate::look::glass_of_app(win.and_then(|k| d.windows.get(k)).map_or("", |w| w.app_id.as_str()));
                             // What it asks for outright goes with the look set for it, as
                             // much stronger or weaker as that is than the windows' default.
                             let base = crate::look::default_glass(crate::look::Place::Windows);
                             let (kb, kz, kd) = (g.blur / base.blur.max(1.0), g.bezel / base.bezel.max(1.0), g.dim / base.dim.max(0.01));
-                            let sc = xf.scale as f32;
                             for (j, p) in sf.glass.iter().enumerate() {
-                                // Surface-local (fractional) → physical.
+                                // Surface-local (fractional) → physical, where the content is now.
                                 let phys = |q: [f32; 4]| {
-                                    let e = |v: f32, o: i32, sh: i32| ((v as f64 - o as f64) * xf.scale).round() as i32 - sh;
-                                    let (x0, y0) = (r.x as f32 + q[0], r.y as f32 + q[1]);
-                                    Rect::from_edges(e(x0, xf.ox, xf.px), e(y0, xf.oy, xf.py), e(x0 + q[2], xf.ox, xf.px), e(y0 + q[3], xf.oy, xf.py))
+                                    let fx = |v: f32| full.x as f32 + v / r.w.max(1) as f32 * full.w as f32;
+                                    let fy = |v: f32| full.y as f32 + v / r.h.max(1) as f32 * full.h as f32;
+                                    Rect::from_edges(fx(q[0]).round() as i32, fy(q[1]).round() as i32, fx(q[0] + q[2]).round() as i32, fy(q[1] + q[3]).round() as i32)
+                                };
+                                let clip = match (p.clip.map(phys), cut) {
+                                    (Some(a), Some(b)) => Some(a.intersect(&b)),
+                                    (a, b) => a.or(b),
                                 };
                                 let mut op = GlassOp {
                                     rect: phys(p.rect),
-                                    radii: p.radii.map(|v| v * sc),
-                                    clip: p.clip.map(phys),
+                                    radii: p.radii.map(|v| v * sc * stretch),
+                                    clip,
                                     layer: 0,
                                     before: draws.len(),
                                     tint: if p.tint == 0 { crate::glass::tint_at(TINT_WINDOW, g.dim) } else { argb_premul(p.tint, kd) },
