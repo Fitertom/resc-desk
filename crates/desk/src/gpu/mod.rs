@@ -1824,6 +1824,30 @@ impl Gpu {
         }
     }
 
+    /// Copies `rects` of output `k`'s last frame (its target, between frames a transfer
+    /// source) into monitor buffer `img`, nothing drawn.
+    unsafe fn scan_copy(&mut self, k: usize, img: H, init: bool, rects: &[Rect]) -> R<()> {
+        let (f, cmd) = (&self.f, self.cmd);
+        (f.vkResetCommandBuffer)(cmd, 0);
+        let bi = CommandBufferBeginInfo { s_type: st::COMMAND_BUFFER_BEGIN_INFO, p_next: std::ptr::null(), flags: ONE_TIME_SUBMIT, inheritance: std::ptr::null() };
+        check((f.vkBeginCommandBuffer)(cmd, &bi), "vkBeginCommandBuffer")?;
+        let old = if init { (stage::TOP, access::NONE, layout::GENERAL, QUEUE_FAMILY_FOREIGN) } else { (stage::TOP, access::NONE, layout::UNDEFINED, QUEUE_FAMILY_IGNORED) };
+        let dst_qf = if init { self.family } else { QUEUE_FAMILY_IGNORED };
+        self.qbarrier(img, old, (stage::TRANSFER, access::TRANSFER_WRITE, layout::TRANSFER_DST, dst_qf));
+        let copies: Vec<ImageCopy> = rects
+            .iter()
+            .map(|r| ImageCopy { src_sub: SubresourceLayers::color(0), src_offset: [r.x, r.y, 0], dst_sub: SubresourceLayers::color(0), dst_offset: [r.x, r.y, 0], extent: [r.w as u32, r.h as u32, 1] })
+            .collect();
+        (f.vkCmdCopyImage)(cmd, self.outs[k].target.img, layout::TRANSFER_SRC, img, layout::TRANSFER_DST, copies.len() as u32, copies.as_ptr());
+        self.qbarrier(img, (stage::TRANSFER, access::TRANSFER_WRITE, layout::TRANSFER_DST, self.family), (stage::BOTTOM, access::NONE, layout::GENERAL, QUEUE_FAMILY_FOREIGN));
+        check((f.vkEndCommandBuffer)(cmd), "vkEndCommandBuffer")?;
+        let si = SubmitInfo { s_type: st::SUBMIT_INFO, p_next: std::ptr::null(), wait_count: 0, wait_sems: std::ptr::null(), wait_stages: std::ptr::null(), cmd_count: 1, cmds: &self.cmd, signal_count: 0, signal_sems: std::ptr::null() };
+        check((f.vkQueueSubmit)(self.queue, 1, &si, self.fence), "vkQueueSubmit")?;
+        check((f.vkWaitForFences)(self.dev, 1, &self.fence, 1, 5_000_000_000), "vkWaitForFences")?;
+        (f.vkResetFences)(self.dev, 1, &self.fence);
+        Ok(())
+    }
+
     /// Reads monitor buffer `idx` of `out_id` back (`ctl direct-check`): copied on the GPU
     /// into the output's readback buffer, what the monitor would show, to compare with the
     /// frame read back the old way.
@@ -1865,16 +1889,21 @@ impl Gpu {
         if fresh {
             damage.add(bounds);
         }
-        // A monitor buffer behind on what it missed: nothing new, but it is caught up (those
-        // rects drawn again, as they are).
+        // A monitor buffer behind on what it missed: nothing new, but it is caught up, copied
+        // from the last frame (still whole in the target) with nothing drawn.
         let scan = match &sink {
             Sink::Scan(idx, missed) => {
                 let out_id = d.outputs[oi].id;
                 let img = self.scans.get(&out_id).and_then(|v| v.get(*idx)).map(|sc| (sc.img.img, sc.init)).ok_or("no such monitor buffer")?;
-                if damage.rects.is_empty() {
-                    for r in missed.iter() {
-                        damage.add(*r);
+                if damage.rects.is_empty() && lw.is_none() {
+                    let rects: Vec<Rect> = missed.iter().map(|r| r.intersect(&bounds)).filter(|r| !r.is_empty()).collect();
+                    if !rects.is_empty() {
+                        unsafe { self.scan_copy(k, img.0, img.1, &rects)? };
+                        if let Some(sc) = self.scans.get_mut(&out_id).and_then(|v| v.get_mut(*idx)) {
+                            sc.init = true;
+                        }
                     }
+                    return Ok(Vec::new());
                 }
                 Some((out_id, *idx, img.0, img.1, missed.iter().map(|r| r.intersect(&bounds)).filter(|r| !r.is_empty()).collect::<Vec<Rect>>()))
             }
