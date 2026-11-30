@@ -75,10 +75,24 @@ pub fn draw_shadow(d: &Desk, wk: WKey, xf: Xf, cv: &mut Canvas, clip: Rect) {
     let reach = SHADOW as f32 * s - dy;
     let area = fr.inflate(xf.len(SHADOW)).intersect(&clip).intersect(&cv.bounds());
     let k2 = 1.0 / (2.0 * sigma * sigma);
+    // Under the window (more than a pixel in) nothing is drawn: those spans of each row are
+    // skipped outright (straight edges: more than 1.5 px from them; the corners' rows only
+    // between the corners).
+    let r = rad.ceil() as i32;
     for y in area.y..area.y1() {
         let row = y as usize * cv.stride;
         let py = y as f32 + 0.5;
+        let (sx0, sx1) = if y >= fr.y + r + 2 && y < fr.y1() - r - 2 {
+            (fr.x + 2, fr.x1() - 2)
+        } else if y >= fr.y + 2 && y < fr.y1() - 2 {
+            (fr.x + r + 2, fr.x1() - r - 2)
+        } else {
+            (0, 0)
+        };
         for x in area.x..area.x1() {
+            if x >= sx0 && x < sx1 {
+                continue;
+            }
             let px = x as f32 + 0.5;
             let inside = crate::render::rrect_sdf(px, py, fr, rad);
             if inside < -1.0 {
@@ -1920,5 +1934,35 @@ pub fn draw_cursor_shape(shape: u32, x: i32, y: i32, xf: Xf, cv: &mut Canvas, cl
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod shadow_skip_tests {
+    use crate::geom::Rect;
+
+    /// Every pixel `draw_shadow` skips under the window is more than a pixel inside it
+    /// (what it skipped before by the distance itself).
+    #[test]
+    fn skipped_spans_are_inside() {
+        for &(w, h) in &[(40, 30), (300, 200), (1280, 720), (57, 401)] {
+            for &rad in &[0.0f32, 1.0, 6.0, 12.0, 12.5, 18.0, 24.0, 32.0, 48.0] {
+                let fr = Rect::new(36, 30, w, h);
+                let r = rad.ceil() as i32;
+                for y in fr.y - 2..fr.y1() + 2 {
+                    let (sx0, sx1) = if y >= fr.y + r + 2 && y < fr.y1() - r - 2 {
+                        (fr.x + 2, fr.x1() - 2)
+                    } else if y >= fr.y + 2 && y < fr.y1() - 2 {
+                        (fr.x + r + 2, fr.x1() - r - 2)
+                    } else {
+                        (0, 0)
+                    };
+                    for x in sx0.max(fr.x - 2)..sx1 {
+                        let s = crate::render::rrect_sdf(x as f32 + 0.5, y as f32 + 0.5, fr, rad);
+                        assert!(s < -1.0, "{w}x{h} r{rad} ({x},{y}) sdf {s}");
+                    }
+                }
+            }
+        }
     }
 }

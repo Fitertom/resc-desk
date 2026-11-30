@@ -897,9 +897,9 @@ pub fn window_surfaces(d: &Desk, wk: WKey) -> Vec<(SKey, Rect)> {
 
 /// A window's frame and shadow into `cv`, whose (0, 0) is physical (`dx`, `dy`) on the
 /// output `xf` belongs to (the GPU's frame texture).
+/// `cv` comes cleared (gpu/mod.rs `stage_canvas`).
 pub fn draw_frame(d: &Desk, wk: WKey, xf: Xf, cv: &mut Canvas) {
     let all = cv.bounds();
-    cv.clear(all);
     let w = &d.windows[wk];
     if shell::dressed(w) && w.tile == Tile::Floating {
         shell::draw_shadow(d, wk, xf, cv, all);
@@ -907,6 +907,12 @@ pub fn draw_frame(d: &Desk, wk: WKey, xf: Xf, cv: &mut Canvas) {
     if w.ssd {
         shell::draw_deco(d, wk, xf, cv, all, crate::glass::frosted() && crate::look::glass_on(&w.app_id, w.ssd));
     }
+}
+
+/// Whether `draw_frame` draws nothing for `wk` (no shadow, no decorations of ours).
+pub fn frame_blank(d: &Desk, wk: WKey) -> bool {
+    let w = &d.windows[wk];
+    !w.ssd && !(shell::dressed(w) && w.tile == Tile::Floating)
 }
 
 /// The logical rect a window's frame texture covers: the frame, plus the shadow when it

@@ -609,9 +609,20 @@ fn frame_key(d: &Desk, wk: WKey, xf: Xf, ext: Rect, at: Rect) -> u64 {
     let q = |v: f64| (v * 1e6).round() as i64;
     let fx = q(xf.fx(ext.x as f64) - at.x as f64);
     let fy = q(xf.fy(ext.y as f64) - at.y as f64);
+    // Written straight into the hasher (no string made per window per frame).
+    struct W<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+    impl std::fmt::Write for W<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            s.hash(self.0);
+            Ok(())
+        }
+    }
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!("{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}", w.tile, w.ssd, w.activated, w.title, w.app_id, hover, pressed, xf.scale.to_bits(), fx, fy, ext.w * 65536 + ext.h, crate::glass::frosted(), crate::look::app_sig(&w.app_id))
-        .hash(&mut h);
+    let app = crate::look::app_win(&w.app_id).map(|a| (a.on, a.radius.to_bits()));
+    let _ = std::fmt::Write::write_fmt(
+        &mut W(&mut h),
+        format_args!("{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{:?}", w.tile, w.ssd, w.activated, w.title, w.app_id, hover, pressed, xf.scale.to_bits(), fx, fy, ext.w * 65536 + ext.h, crate::glass::frosted(), app),
+    );
     h.finish()
 }
 
@@ -1583,11 +1594,19 @@ impl Gpu {
     }
 
     /// Window `wk`'s frame texture on output `k`, redrawn only when what it shows changed.
-    unsafe fn sync_frame(&mut self, d: &Desk, k: usize, wk: WKey, xf: Xf, ups: &mut Vec<Upload>) -> R<Option<(H, Rect)>> {
+    /// None: no frame here; Some(None): a frame with nothing to draw (no shadow, no
+    /// decorations: a program's own, not floating), so no texture of its size kept.
+    unsafe fn sync_frame(&mut self, d: &Desk, k: usize, wk: WKey, xf: Xf, ups: &mut Vec<Upload>) -> R<Option<Option<(H, Rect)>>> {
         let Some(ext) = crate::render::frame_extent(d, wk) else { return Ok(None) };
         let at = xf.r(ext);
         if at.is_empty() {
             return Ok(None);
+        }
+        if crate::render::frame_blank(d, wk) {
+            if let Some(f) = self.outs[k].frames.remove(&wk) {
+                self.free_tex(&f.tex);
+            }
+            return Ok(Some(None));
         }
         let key = frame_key(d, wk, xf, ext, at);
         let ok = self.outs[k].frames.get(&wk).map_or(false, |f| f.tex.w == at.w && f.tex.h == at.h);
@@ -1609,7 +1628,7 @@ impl Gpu {
         f.tex.fresh = false;
         f.key = key;
         f.at = at;
-        Ok(Some((set, at)))
+        Ok(Some(Some((set, at))))
     }
 
     unsafe fn set(&self, view: H, sampler: H, all: bool) -> R<H> {
@@ -1999,7 +2018,7 @@ impl Gpu {
                         zones.push((op.rect, op.cover));
                         win_ops.push(op);
                     }
-                    if let Some((set, at)) = unsafe { self.sync_frame(d, k, wk, xf, &mut ups)? } {
+                    if let Some(Some((set, at))) = unsafe { self.sync_frame(d, k, wk, xf, &mut ups)? } {
                         draws.push(Draw::Tex { set, dst: at, uv: [0.0, 0.0, 1.0, 1.0], round: round_pc(xf, Some((f.rect, f.radius))), alpha: 1.0 });
                         gens.push(self.outs[k].frames.get(&wk).map_or(0, |f| f.key));
                     }
@@ -2034,9 +2053,11 @@ impl Gpu {
                         }
                         win_ops.push(op);
                     }
-                    if let Some((set, at)) = unsafe { self.sync_frame(d, k, wk, xf, &mut ups)? } {
-                        draws.push(Draw::Tex { set, dst: at, uv: [0.0, 0.0, 1.0, 1.0], round: [0.0; 6], alpha: 1.0 });
-                        gens.push(self.outs[k].frames.get(&wk).map_or(0, |f| f.key));
+                    if let Some(fr) = unsafe { self.sync_frame(d, k, wk, xf, &mut ups)? } {
+                        if let Some((set, at)) = fr {
+                            draws.push(Draw::Tex { set, dst: at, uv: [0.0, 0.0, 1.0, 1.0], round: [0.0; 6], alpha: 1.0 });
+                            gens.push(self.outs[k].frames.get(&wk).map_or(0, |f| f.key));
+                        }
                         frames_seen.push(wk);
                     }
                 }
