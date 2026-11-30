@@ -14,6 +14,8 @@ const fn fourcc(s: &[u8; 4]) -> u32 {
 }
 pub const ARGB8888: u32 = fourcc(b"AR24");
 pub const XRGB8888: u32 = fourcc(b"XR24");
+/// 10 bits a channel (an HDR monitor's buffers).
+pub const XRGB2101010: u32 = fourcc(b"XR30");
 pub const ABGR8888: u32 = fourcc(b"AB24");
 pub const XBGR8888: u32 = fourcc(b"XB24");
 /// The formats we take, all 8 bits per channel in one plane.

@@ -455,8 +455,11 @@ struct Direct {
     fbs: Vec<u32>,
     handles: Vec<u32>,
     missed: Vec<Damage>,
+    /// The panel's size, turn and depth they were made for.
     w: i32,
     h: i32,
+    rot: u16,
+    deep: bool,
 }
 
 impl Monitor {
@@ -989,15 +992,17 @@ impl Drm {
             return false;
         }
         let m = &self.mons[mi];
-        !m.direct_off && m.rot == 0 && !m.deep && !matches!(m.role, Role::Mirror(_)) && !self.mons.iter().any(|x| x.role == Role::Mirror(m.name.clone()))
+        !m.direct_off && !matches!(m.role, Role::Mirror(_)) && !self.mons.iter().any(|x| x.role == Role::Mirror(m.name.clone()))
     }
 
     /// A frame of output `oi` straight into a GPU buffer of monitor `mi`, flipped in. False:
     /// it could not (then never again for it); the dumb buffers take over from a whole frame.
     fn present_direct(&mut self, d: &mut Desk, oi: usize, mi: usize, leaving: bool) -> bool {
-        let (w, h) = (self.mons[mi].w, self.mons[mi].h);
+        let (pw, ph, rot, deep) = (self.mons[mi].w, self.mons[mi].h, self.mons[mi].rot, self.mons[mi].deep);
+        // The frame upright (turned on the GPU into the panel's buffers).
+        let (w, h) = self.mons[mi].dims();
         let full = Rect::new(0, 0, w, h);
-        if self.mons[mi].direct.as_ref().map_or(true, |x| x.w != w || x.h != h) && !self.make_direct(d, oi, mi) {
+        if self.mons[mi].direct.as_ref().map_or(true, |x| x.w != pw || x.h != ph || x.rot != rot || x.deep != deep) && !self.make_direct(d, oi, mi) {
             self.mons[mi].direct_off = true;
             return false;
         }
@@ -1068,9 +1073,10 @@ impl Drm {
     fn make_direct(&mut self, d: &mut Desk, oi: usize, mi: usize) -> bool {
         self.drop_direct(mi);
         let (w, h, name) = (self.mons[mi].w, self.mons[mi].h, self.mons[mi].name.clone());
+        let (rot, deep) = (self.mons[mi].rot, self.mons[mi].deep);
         let id = d.outputs[oi].id;
         let Some(g) = d.gpu.as_mut() else { return false };
-        let ex = match g.scan_export(id, w, h, 2) {
+        let ex = match g.scan_export(id, w, h, 2, rot, deep) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("drm: {name}: no direct frames ({e})");
@@ -1078,7 +1084,7 @@ impl Drm {
             }
         };
         let raw = self.fd.as_raw_fd();
-        let mut dr = Direct { fbs: Vec::new(), handles: Vec::new(), missed: vec![Damage::default(), Damage::default()], w, h };
+        let mut dr = Direct { fbs: Vec::new(), handles: Vec::new(), missed: vec![Damage::default(), Damage::default()], w, h, rot, deep };
         for e in &ex {
             let mut ph = PrimeHandle { fd: e.fd.as_raw_fd(), ..Default::default() };
             if let Err(err) = unsafe { ioctl_ptr(raw, PRIME_FD_TO_HANDLE, &mut ph) } {
@@ -1089,7 +1095,8 @@ impl Drm {
                 return false;
             }
             dr.handles.push(ph.handle);
-            let mut cmd = FbCmd2 { width: w as u32, height: h as u32, pixel_format: crate::dmabuf::XRGB8888, ..Default::default() };
+            let format = if deep { crate::dmabuf::XRGB2101010 } else { crate::dmabuf::XRGB8888 };
+            let mut cmd = FbCmd2 { width: w as u32, height: h as u32, pixel_format: format, ..Default::default() };
             cmd.handles[0] = ph.handle;
             cmd.pitches[0] = e.stride;
             cmd.offsets[0] = e.offset;
@@ -1887,10 +1894,13 @@ impl Drm {
         let m = &self.mons[mi];
         let (w, h) = m.dims();
         let mut px = if m.last_direct {
-            // In the GPU's monitor buffers: the one drawn last.
-            let idx = if m.flip_pending { 1 - m.front } else { m.front };
+            // The GPU's monitor buffers have it (turned, maybe PQ): the frame it was made from.
             let out = d.outputs[oi].id;
-            d.gpu.as_mut()?.scan_peek(out, idx, w, h).ok()?
+            let (px, fw, fh) = d.gpu.as_mut()?.frame_peek(out).ok()?;
+            if (fw, fh) != (w, h) {
+                return None;
+            }
+            px
         } else {
             if m.shadow.len() != (w * h) as usize {
                 return None;

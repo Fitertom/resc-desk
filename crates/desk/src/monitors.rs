@@ -310,6 +310,13 @@ fn luts() -> &'static Luts {
     })
 }
 
+/// `pq10`'s tables, for the GPU to do exactly the same (gpu/mod.rs, panel.frag): sRGB byte →
+/// linear, and the PQ code of each of the 16384 steps.
+pub fn pq_tables() -> (&'static [f32; 256], &'static [u16]) {
+    let t = luts();
+    (&t.lin, &t.pq)
+}
+
 /// SMPTE ST 2084: linear (1 = 10000 nits) → signal 0..1.
 pub fn pq_encode(l: f32) -> f32 {
     let (m1, m2, c1, c2, c3) = (0.159_301_76, 78.843_75, 0.835_937_5, 18.851_563, 18.6875);

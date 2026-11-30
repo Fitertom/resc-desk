@@ -36,6 +36,9 @@ const SPV_LAYER: &[u8] = include_bytes!("../../../../shaders/spv/layer.frag.spv"
 const SPV_GLASS_VERT: &[u8] = include_bytes!("../../../../shaders/spv/glass.vert.spv");
 const SPV_SHADOW: &[u8] = include_bytes!("../../../../shaders/spv/shadow.frag.spv");
 const SPV_FRONT: &[u8] = include_bytes!("../../../../shaders/spv/front.frag.spv");
+const SPV_PANEL: &[u8] = include_bytes!("../../../../shaders/spv/panel.frag.spv");
+/// VK_FORMAT_A2R10G10B10_UNORM_PACK32: DRM XRGB2101010, an HDR monitor's buffers.
+const FMT_10: u32 = 58;
 const SPV_UI_VERT: &[u8] = include_bytes!("../../../../shaders/spv/ui.vert.spv");
 const SPV_UI_FRAG: &[u8] = include_bytes!("../../../../shaders/spv/ui.frag.spv");
 const SPV_GLASS_FRAG: &[u8] = include_bytes!("../../../../shaders/spv/glass.frag.spv");
@@ -276,6 +279,8 @@ pub struct Gpu {
     p_shadow: H,
     /// A surfacing window's front (front.frag over the backdrop, surfacing.rs).
     p_front: H,
+    /// panel.frag into a monitor's own buffer format: 8-bit, 10-bit.
+    p_panel: [H; 2],
     p_glass: H,
     p_tex: H,
     /// blur.frag: one direction of the frost's gaussian.
@@ -303,6 +308,12 @@ pub struct Gpu {
     /// Monitors' own buffers (by output id) the frame goes into straight (`scan_export`): the
     /// KMS backend shows them as they are, nothing read back.
     scans: HashMap<u32, Vec<Scan>>,
+    /// A turned or HDR monitor's frame made on the GPU (panel.frag) before it goes into its
+    /// buffers, by output id.
+    convs: HashMap<u32, Conv>,
+    /// monitors.rs `pq10`'s tables for panel.frag (128×130, a u32 in each texel's bytes):
+    /// made with the first HDR monitor's.
+    pq_lut: Option<Tex>,
     /// Upload buffers for this frame's texture data, each with how much of it is taken.
     arena: Vec<(Buffer, u64)>,
     /// Frames in a row that needed no more than one small arena buffer (the big ones, made
@@ -343,6 +354,19 @@ enum Vin {
 struct Scan {
     img: Image,
     init: bool,
+}
+
+/// A monitor shown turned or in HDR: the frame (upright, 8-bit) goes through panel.frag
+/// into `pan` (the panel's size and format), then into its buffers.
+struct Conv {
+    pan: Image,
+    rot: u16,
+    hdr: bool,
+    pw: i32,
+    ph: i32,
+    /// The frame sampled (its target's view, `view`); made at the first frame.
+    set: H,
+    view: H,
 }
 
 /// A monitor buffer for the KMS backend: its dma-buf, row pitch, offset and modifier.
@@ -864,6 +888,7 @@ impl Gpu {
             p_over: 0,
             p_shadow: 0,
             p_front: 0,
+            p_panel: [0; 2],
             p_glass: 0,
             p_blur: 0,
             p_tex: 0,
@@ -879,6 +904,8 @@ impl Gpu {
             ghost_dma: HashMap::new(),
             last_dma: HashMap::new(),
             scans: HashMap::new(),
+            convs: HashMap::new(),
+            pq_lut: None,
             arena: Vec::new(),
             arena_idle: 0,
             family,
@@ -954,6 +981,7 @@ impl Gpu {
         let m_gvert = module(SPV_GLASS_VERT)?;
         let m_shadow = module(SPV_SHADOW)?;
         let m_front = module(SPV_FRONT)?;
+        let m_panel = module(SPV_PANEL)?;
         let m_uivert = module(SPV_UI_VERT)?;
         let m_uifrag = module(SPV_UI_FRAG)?;
         let m_svert = module(SPV_SURF_VERT)?;
@@ -974,6 +1002,10 @@ impl Gpu {
         self.p_tex = self.pipeline(m_svert, m_sfrag, true, false, TOPOLOGY_TRIANGLE_STRIP)?;
         self.p_lens = self.pipeline(m_gvert, m_gfrag, true, false, TOPOLOGY_TRIANGLE_STRIP)?;
         self.p_blur = self.pipeline(m_full, m_blur, false, false, TOPOLOGY_TRIANGLE_LIST)?;
+        self.p_panel = [
+            self.pipeline_fmt(m_full, m_panel, None, Vin::None, TOPOLOGY_TRIANGLE_LIST, FMT)?,
+            self.pipeline_fmt(m_full, m_panel, None, Vin::None, TOPOLOGY_TRIANGLE_LIST, FMT_10)?,
+        ];
         // Instanced like the glass (12 vec4 per drop).
         self.p_drop = self.pipeline(m_dvert, m_dfrag, true, true, TOPOLOGY_TRIANGLE_STRIP)?;
         // The trails are half floats: their fade is exact and goes all the way to nothing.
@@ -982,7 +1014,7 @@ impl Gpu {
         self.p_lw_sub = self.pipeline_fmt(m_full, m_lw_solid, Some(BLEND_OP_REVERSE_SUBTRACT), Vin::None, TOPOLOGY_TRIANGLE_LIST, tf)?;
         self.p_lw_tint = self.pipeline_fmt(m_full, m_lw_tint, Some(0), Vin::None, TOPOLOGY_TRIANGLE_LIST, tf)?;
         self.p_lw_seg = self.pipeline_fmt(m_lw_sv, m_lw_sf, Some(0), Vin::Seg, TOPOLOGY_TRIANGLE_STRIP, tf)?;
-        for m in [m_full, m_layer, m_gvert, m_shadow, m_front, m_uivert, m_uifrag, m_svert, m_sfrag, m_gfrag, m_blur, m_dvert, m_dfrag, m_lw_solid, m_lw_tint, m_lw_sv, m_lw_sf] {
+        for m in [m_full, m_layer, m_gvert, m_shadow, m_front, m_panel, m_uivert, m_uifrag, m_svert, m_sfrag, m_gfrag, m_blur, m_dvert, m_dfrag, m_lw_solid, m_lw_tint, m_lw_sv, m_lw_sf] {
             (self.f.vkDestroyShaderModule)(dev, m, null);
         }
         Ok(())
@@ -1698,7 +1730,7 @@ impl Gpu {
             let set = self.set(img.view, self.s_near, false)?;
             layers.push((img, buf, set));
         }
-        let target = self.image(w, h, 1, usage::COLOR_ATTACHMENT | usage::TRANSFER_SRC)?;
+        let target = self.image(w, h, 1, usage::COLOR_ATTACHMENT | usage::TRANSFER_SRC | usage::SAMPLED)?;
         let backdrop = self.image(w, h, levels, usage::TRANSFER_SRC | usage::TRANSFER_DST | usage::SAMPLED)?;
         let bd_set = self.set(backdrop.view, self.s_mip, true)?;
         let mut blurs = vec![None];
@@ -1756,16 +1788,26 @@ impl Gpu {
         self.render_into(d, oi, w, h, damage, Sink::Scan(idx, missed))
     }
 
-    /// `n` buffers for monitor (output id) `out_id`, `w`×`h`, the frame goes into straight
-    /// (`render_scan`): linear B8G8R8A8 (DRM XRGB8888), in device memory exported as dma-bufs
-    /// the KMS backend makes framebuffers of. Their old ones go.
-    pub fn scan_export(&mut self, out_id: u32, w: i32, h: i32, n: usize) -> R<Vec<ScanExport>> {
+    /// `n` buffers for monitor (output id) `out_id`, `w`×`h` (the panel's), the frame goes
+    /// into straight (`render_scan`): linear B8G8R8A8 (DRM XRGB8888), or A2R10G10B10 (DRM
+    /// XRGB2101010) when `hdr`, in device memory exported as dma-bufs the KMS backend makes
+    /// framebuffers of. Turned by `rot` or HDR, the frame goes through panel.frag on the way.
+    /// Their old ones go.
+    pub fn scan_export(&mut self, out_id: u32, w: i32, h: i32, n: usize, rot: u16, hdr: bool) -> R<Vec<ScanExport>> {
         self.scan_free(out_id);
         let dma = *self.dma.as_ref().ok_or("no dma-buf export here")?;
+        let fmt = if hdr { FMT_10 } else { FMT };
+        if hdr && self.pq_lut.is_none() {
+            self.pq_lut = Some(unsafe { self.make_pq_lut()? });
+        }
+        if rot != 0 || hdr {
+            let pan = unsafe { self.image_fmt(w, h, 1, usage::COLOR_ATTACHMENT | usage::TRANSFER_SRC, false, fmt)? };
+            self.convs.insert(out_id, Conv { pan, rot, hdr, pw: w, ph: h, set: 0, view: 0 });
+        }
         let mut made = Vec::new();
         let mut out = Vec::new();
         for _ in 0..n {
-            match unsafe { self.scan_image(&dma, w, h) } {
+            match unsafe { self.scan_image(&dma, w, h, fmt) } {
                 Ok((img, ex)) => {
                     made.push(Scan { img, init: false });
                     out.push(ex);
@@ -1774,6 +1816,7 @@ impl Gpu {
                     for sc in made {
                         unsafe { self.free_image(&sc.img) };
                     }
+                    self.scan_free(out_id);
                     return Err(e);
                 }
             }
@@ -1782,7 +1825,7 @@ impl Gpu {
         Ok(out)
     }
 
-    unsafe fn scan_image(&self, dma: &DmaFns, w: i32, h: i32) -> R<(Image, ScanExport)> {
+    unsafe fn scan_image(&self, dma: &DmaFns, w: i32, h: i32, fmt: u32) -> R<(Image, ScanExport)> {
         let null = std::ptr::null();
         let ext = ExternalMemoryImageCreateInfo { s_type: sx::EXTERNAL_MEMORY_IMAGE_CREATE_INFO, p_next: null, handle_types: HANDLE_DMA_BUF };
         let ci = ImageCreateInfo {
@@ -1790,7 +1833,7 @@ impl Gpu {
             p_next: &ext as *const _ as P,
             flags: 0,
             image_type: IMAGE_TYPE_2D,
-            format: FMT,
+            format: fmt,
             extent: [w as u32, h as u32, 1],
             mip_levels: 1,
             array_layers: 1,
@@ -1840,13 +1883,107 @@ impl Gpu {
 
     /// Monitor `out_id`'s buffers go (it went, or changed size, or draws the old way again).
     pub fn scan_free(&mut self, out_id: u32) {
-        if let Some(v) = self.scans.remove(&out_id) {
-            unsafe {
-                (self.f.vkDeviceWaitIdle)(self.dev);
-                for sc in v {
-                    self.free_image(&sc.img);
-                }
+        let v = self.scans.remove(&out_id);
+        let c = self.convs.remove(&out_id);
+        if v.is_none() && c.is_none() {
+            return;
+        }
+        unsafe {
+            (self.f.vkDeviceWaitIdle)(self.dev);
+            for sc in v.into_iter().flatten() {
+                self.free_image(&sc.img);
             }
+            if let Some(c) = c {
+                if c.set != 0 {
+                    (self.f.vkFreeDescriptorSets)(self.dev, self.dpool, 1, &c.set);
+                }
+                self.free_image(&c.pan);
+            }
+        }
+    }
+
+    /// panel.frag's tables (monitors.rs `pq_tables`): rows 0..128 the PQ codes of the 16384
+    /// steps, rows 128..130 the 256 sRGB → linear values (their f32 bits), each a u32 in a
+    /// texel's bytes (B, G, R, A low to high).
+    unsafe fn make_pq_lut(&self) -> R<Tex> {
+        let (lin, pq) = crate::monitors::pq_tables();
+        let mut v: Vec<u32> = pq.iter().map(|c| *c as u32).collect();
+        v.resize(128 * 128, 0);
+        v.extend(lin.iter().map(|x| x.to_bits()));
+        let (w, h) = (128, 130);
+        let t = self.tex(w, h, false, true)?;
+        let buf = self.buffer((w * h * 4) as u64, usage::TRANSFER_SRC)?;
+        std::ptr::copy_nonoverlapping(v.as_ptr(), buf.ptr as *mut u32, v.len());
+        let (f, cmd) = (&self.f, self.cmd);
+        (f.vkResetCommandBuffer)(cmd, 0);
+        let bi = CommandBufferBeginInfo { s_type: st::COMMAND_BUFFER_BEGIN_INFO, p_next: std::ptr::null(), flags: ONE_TIME_SUBMIT, inheritance: std::ptr::null() };
+        check((f.vkBeginCommandBuffer)(cmd, &bi), "vkBeginCommandBuffer")?;
+        let col = SubresourceRange::color(0, 1);
+        self.barrier(t.img.img, col, (stage::TOP, access::NONE, layout::UNDEFINED), (stage::TRANSFER, access::TRANSFER_WRITE, layout::TRANSFER_DST));
+        let c = BufferImageCopy { buffer_offset: 0, row_length: 0, image_height: 0, sub: SubresourceLayers::color(0), offset: [0, 0, 0], extent: [w as u32, h as u32, 1] };
+        (f.vkCmdCopyBufferToImage)(cmd, buf.buf, t.img.img, layout::TRANSFER_DST, 1, &c);
+        self.barrier(t.img.img, col, (stage::TRANSFER, access::TRANSFER_WRITE, layout::TRANSFER_DST), (stage::FRAGMENT, access::SHADER_READ, layout::SHADER_READ));
+        check((f.vkEndCommandBuffer)(cmd), "vkEndCommandBuffer")?;
+        let si = SubmitInfo { s_type: st::SUBMIT_INFO, p_next: std::ptr::null(), wait_count: 0, wait_sems: std::ptr::null(), wait_stages: std::ptr::null(), cmd_count: 1, cmds: &self.cmd, signal_count: 0, signal_sems: std::ptr::null() };
+        let r = check((f.vkQueueSubmit)(self.queue, 1, &si, self.fence), "vkQueueSubmit").and_then(|_| check((f.vkWaitForFences)(self.dev, 1, &self.fence, 1, 5_000_000_000), "vkWaitForFences"));
+        (f.vkResetFences)(self.dev, 1, &self.fence);
+        self.free_buffer(&buf);
+        if let Err(e) = r {
+            self.free_tex(&t);
+            return Err(e);
+        }
+        Ok(t)
+    }
+
+    /// A set with `views` in its first bindings (sampled nearest, read in SHADER_READ).
+    unsafe fn set_views(&self, views: &[H]) -> R<H> {
+        let ai = DescriptorSetAllocateInfo { s_type: st::DESCRIPTOR_SET_ALLOCATE_INFO, p_next: std::ptr::null(), pool: self.dpool, count: 1, layouts: &self.dsl };
+        let mut set = 0;
+        check((self.f.vkAllocateDescriptorSets)(self.dev, &ai, &mut set), "vkAllocateDescriptorSets")?;
+        let infos: Vec<DescriptorImageInfo> = views.iter().map(|v| DescriptorImageInfo { sampler: self.s_near, view: *v, layout: layout::SHADER_READ }).collect();
+        let writes: Vec<WriteDescriptorSet> = infos
+            .iter()
+            .enumerate()
+            .map(|(b, info)| WriteDescriptorSet {
+                s_type: st::WRITE_DESCRIPTOR_SET,
+                p_next: std::ptr::null(),
+                set,
+                binding: b as u32,
+                array_element: 0,
+                count: 1,
+                ty: DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+                image_info: info,
+                buffer_info: std::ptr::null(),
+                texel_views: std::ptr::null(),
+            })
+            .collect();
+        (self.f.vkUpdateDescriptorSets)(self.dev, writes.len() as u32, writes.as_ptr(), 0, std::ptr::null());
+        Ok(set)
+    }
+
+    /// The frame output `out_id` drew last (upright, XRGB8888), read back from its target.
+    pub fn frame_peek(&mut self, out_id: u32) -> R<(Vec<u32>, i32, i32)> {
+        let k = self.outs.iter().position(|o| o.id == out_id).ok_or("no such output")?;
+        if self.outs[k].fresh {
+            return Err("nothing drawn yet".into());
+        }
+        let (w, h) = (self.outs[k].w, self.outs[k].h);
+        unsafe {
+            let (rb, rb_ptr) = self.readback(k)?;
+            let (f, cmd) = (&self.f, self.cmd);
+            (f.vkResetCommandBuffer)(cmd, 0);
+            let bi = CommandBufferBeginInfo { s_type: st::COMMAND_BUFFER_BEGIN_INFO, p_next: std::ptr::null(), flags: ONE_TIME_SUBMIT, inheritance: std::ptr::null() };
+            check((f.vkBeginCommandBuffer)(cmd, &bi), "vkBeginCommandBuffer")?;
+            let c = BufferImageCopy { buffer_offset: 0, row_length: w as u32, image_height: h as u32, sub: SubresourceLayers::color(0), offset: [0, 0, 0], extent: [w as u32, h as u32, 1] };
+            (f.vkCmdCopyImageToBuffer)(cmd, self.outs[k].target.img, layout::TRANSFER_SRC, rb, 1, &c);
+            let mb = MemoryBarrier { s_type: st::MEMORY_BARRIER, p_next: std::ptr::null(), src_access: access::TRANSFER_WRITE, dst_access: access::HOST_READ };
+            (f.vkCmdPipelineBarrier)(cmd, stage::TRANSFER, stage::HOST, 0, 1, &mb, 0, std::ptr::null(), 0, std::ptr::null());
+            check((f.vkEndCommandBuffer)(cmd), "vkEndCommandBuffer")?;
+            let si = SubmitInfo { s_type: st::SUBMIT_INFO, p_next: std::ptr::null(), wait_count: 0, wait_sems: std::ptr::null(), wait_stages: std::ptr::null(), cmd_count: 1, cmds: &self.cmd, signal_count: 0, signal_sems: std::ptr::null() };
+            check((f.vkQueueSubmit)(self.queue, 1, &si, self.fence), "vkQueueSubmit")?;
+            check((f.vkWaitForFences)(self.dev, 1, &self.fence, 1, 5_000_000_000), "vkWaitForFences")?;
+            (f.vkResetFences)(self.dev, 1, &self.fence);
+            Ok((std::slice::from_raw_parts(rb_ptr as *const u32, (w * h) as usize).to_vec(), w, h))
         }
     }
 
@@ -1932,7 +2069,12 @@ impl Gpu {
             Sink::Scan(idx, missed) => {
                 let out_id = d.outputs[oi].id;
                 let img = self.scans.get(&out_id).and_then(|v| v.get(*idx)).map(|sc| (sc.img.img, sc.init)).ok_or("no such monitor buffer")?;
-                if damage.rects.is_empty() && lw.is_none() {
+                if damage.rects.is_empty() && lw.is_some() == false && self.convs.contains_key(&out_id) {
+                    // Turned or HDR: caught up by drawing them again (through panel.frag).
+                    for r in missed.iter() {
+                        damage.add(*r);
+                    }
+                } else if damage.rects.is_empty() && lw.is_none() {
                     let rects: Vec<Rect> = missed.iter().map(|r| r.intersect(&bounds)).filter(|r| !r.is_empty()).collect();
                     if !rects.is_empty() {
                         unsafe { self.scan_copy(k, img.0, img.1, &rects)? };
@@ -2421,6 +2563,24 @@ impl Gpu {
                 self.outs[k].gcache.insert(op.id, GCache { img, set, level, under: 0, fresh: true });
             }
             self.write_instances(k, &ops, s);
+            // A turned or HDR monitor's: the frame sampled by panel.frag (a set made again
+            // when the target is a new one).
+            if let Some(id) = scan.as_ref().map(|s| s.0) {
+                let tv = self.outs[k].target.view;
+                if let Some((old, view)) = self.convs.get(&id).map(|c| (c.set, c.view)) {
+                    if view != tv {
+                        if old != 0 {
+                            (self.f.vkFreeDescriptorSets)(self.dev, self.dpool, 1, &old);
+                        }
+                        // The frame, and the PQ tables (the frame again when not HDR).
+                        let lut = self.pq_lut.as_ref().map_or(tv, |t| t.img.view);
+                        let set = self.set_views(&[tv, lut])?;
+                        let c = self.convs.get_mut(&id).unwrap();
+                        c.set = set;
+                        c.view = tv;
+                    }
+                }
+            }
             let to_scan = scan.as_ref().map(|(_, _, img, init, missed)| (*img, *init, missed.as_slice()));
             captured = self.record(k, &ups, &lcopy, &rects, &ops, &draws, &covers, &[ldraws, l2draws], &dmas, s, lw.as_ref(), to_scan)?;
             let stages = vec![stage::FRAGMENT; waits.len()];
@@ -3134,18 +3294,76 @@ impl Gpu {
 
         // 3. Into the monitor's own buffer (what changed, and what it missed), on the GPU; it
         // goes back to the display (the foreign queue) when done.
-        self.barrier(out.target.img, col, (stage::COLOR_OUTPUT, access::COLOR_WRITE, layout::COLOR_ATTACHMENT), (stage::TRANSFER, access::TRANSFER_READ, layout::TRANSFER_SRC));
+        let conv = scan.and_then(|_| self.convs.get(&out.id)).filter(|c| c.set != 0);
+        let mut from = out.target.img;
+        let mut panel_rects: Vec<Rect> = Vec::new();
+        if let (Some(c), Some((_, _, missed))) = (conv, scan) {
+            // Turned or HDR: the frame through panel.frag into the panel's picture, in the
+            // rects (upright → the panel's), which then go into the monitor's buffer.
+            self.barrier(out.target.img, col, (stage::COLOR_OUTPUT, access::COLOR_WRITE, layout::COLOR_ATTACHMENT), (stage::FRAGMENT, access::SHADER_READ, layout::SHADER_READ));
+            let up = Rect::new(0, 0, out.w, out.h);
+            for r in rects.iter().chain(missed.iter()) {
+                let pr = crate::monitors::rect_to_panel(r.intersect(&up), out.w, out.h, c.rot).intersect(&Rect::new(0, 0, c.pw, c.ph));
+                if !pr.is_empty() {
+                    panel_rects.push(pr);
+                }
+            }
+            self.barrier(c.pan.img, col, (stage::TOP, access::NONE, layout::UNDEFINED), (stage::COLOR_OUTPUT, access::COLOR_WRITE, layout::COLOR_ATTACHMENT));
+            let att = RenderingAttachmentInfo {
+                s_type: st::RENDERING_ATTACHMENT_INFO,
+                p_next: std::ptr::null(),
+                view: c.pan.view,
+                layout: layout::COLOR_ATTACHMENT,
+                resolve_mode: 0,
+                resolve_view: 0,
+                resolve_layout: 0,
+                load_op: LOAD_OP_LOAD,
+                store_op: STORE_OP_STORE,
+                clear: [0.0; 4],
+            };
+            let ri = RenderingInfo {
+                s_type: st::RENDERING_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                area: Rect2D { x: 0, y: 0, w: c.pw as u32, h: c.ph as u32 },
+                layer_count: 1,
+                view_mask: 0,
+                color_count: 1,
+                colors: &att,
+                depth: std::ptr::null(),
+                stencil: std::ptr::null(),
+            };
+            (f.vkCmdBeginRendering)(cmd, &ri);
+            let vp = Viewport { x: 0.0, y: 0.0, w: c.pw as f32, h: c.ph as f32, min_depth: 0.0, max_depth: 1.0 };
+            (f.vkCmdSetViewport)(cmd, 0, 1, &vp);
+            (f.vkCmdBindPipeline)(cmd, BIND_GRAPHICS, self.p_panel[c.hdr as usize]);
+            (f.vkCmdBindDescriptorSets)(cmd, BIND_GRAPHICS, self.layout, 0, 1, &c.set, 0, std::ptr::null());
+            let mut pc = [0i32; PC_SIZE as usize / 4];
+            pc[0..4].copy_from_slice(&[out.w, out.h, c.rot as i32, c.hdr as i32]);
+            (f.vkCmdPushConstants)(cmd, self.layout, SHADER_VERTEX | SHADER_FRAGMENT, 0, PC_SIZE, pc.as_ptr() as P);
+            for r in &panel_rects {
+                (f.vkCmdSetScissor)(cmd, 0, 1, &Rect2D { x: r.x, y: r.y, w: r.w as u32, h: r.h as u32 });
+                (f.vkCmdDraw)(cmd, 3, 1, 0, 0);
+            }
+            (f.vkCmdEndRendering)(cmd);
+            self.barrier(c.pan.img, col, (stage::COLOR_OUTPUT, access::COLOR_WRITE, layout::COLOR_ATTACHMENT), (stage::TRANSFER, access::TRANSFER_READ, layout::TRANSFER_SRC));
+            // (The target as the next frame expects it.)
+            self.barrier(out.target.img, col, (stage::FRAGMENT, access::SHADER_READ, layout::SHADER_READ), (stage::TRANSFER, access::TRANSFER_READ, layout::TRANSFER_SRC));
+            from = c.pan.img;
+        } else {
+            self.barrier(out.target.img, col, (stage::COLOR_OUTPUT, access::COLOR_WRITE, layout::COLOR_ATTACHMENT), (stage::TRANSFER, access::TRANSFER_READ, layout::TRANSFER_SRC));
+        }
         if let Some((img, init, missed)) = scan {
             let old = if init { (stage::TOP, access::NONE, layout::GENERAL, QUEUE_FAMILY_FOREIGN) } else { (stage::TOP, access::NONE, layout::UNDEFINED, QUEUE_FAMILY_IGNORED) };
             let dst_qf = if init { self.family } else { QUEUE_FAMILY_IGNORED };
             self.qbarrier(img, old, (stage::TRANSFER, access::TRANSFER_WRITE, layout::TRANSFER_DST, dst_qf));
-            let copies: Vec<ImageCopy> = rects
+            let src: Vec<Rect> = if conv.is_some() { panel_rects } else { rects.iter().chain(missed.iter()).copied().collect() };
+            let copies: Vec<ImageCopy> = src
                 .iter()
-                .chain(missed.iter())
                 .map(|r| ImageCopy { src_sub: SubresourceLayers::color(0), src_offset: [r.x, r.y, 0], dst_sub: SubresourceLayers::color(0), dst_offset: [r.x, r.y, 0], extent: [r.w as u32, r.h as u32, 1] })
                 .collect();
             if !copies.is_empty() {
-                (f.vkCmdCopyImage)(cmd, out.target.img, layout::TRANSFER_SRC, img, layout::TRANSFER_DST, copies.len() as u32, copies.as_ptr());
+                (f.vkCmdCopyImage)(cmd, from, layout::TRANSFER_SRC, img, layout::TRANSFER_DST, copies.len() as u32, copies.as_ptr());
             }
             self.qbarrier(img, (stage::TRANSFER, access::TRANSFER_WRITE, layout::TRANSFER_DST, self.family), (stage::BOTTOM, access::NONE, layout::GENERAL, QUEUE_FAMILY_FOREIGN));
             for &(img, _) in dmas {
@@ -3185,6 +3403,9 @@ impl Drop for Gpu {
         unsafe {
             let null = std::ptr::null();
             (self.f.vkDeviceWaitIdle)(self.dev);
+            if let Some(t) = self.pq_lut.take() {
+                self.free_tex(&t);
+            }
             for (_, v) in std::mem::take(&mut self.scans) {
                 for sc in v {
                     self.free_image(&sc.img);
@@ -3202,7 +3423,7 @@ impl Drop for Gpu {
             for (b, _) in std::mem::take(&mut self.arena) {
                 self.free_buffer(&b);
             }
-            for p in [self.p_copy, self.p_over, self.p_shadow, self.p_front, self.p_glass, self.p_tex, self.p_lens, self.p_blur, self.p_drop, self.p_lw_fade, self.p_lw_sub, self.p_lw_tint, self.p_lw_seg] {
+            for p in [self.p_panel[0], self.p_panel[1], self.p_copy, self.p_over, self.p_shadow, self.p_front, self.p_glass, self.p_tex, self.p_lens, self.p_blur, self.p_drop, self.p_lw_fade, self.p_lw_sub, self.p_lw_tint, self.p_lw_seg] {
                 (self.f.vkDestroyPipeline)(self.dev, p, null);
             }
             for s in [self.s_near, self.s_mip, self.s_lin] {

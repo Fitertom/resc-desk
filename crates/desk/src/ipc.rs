@@ -429,34 +429,45 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
             d.damage_all();
             crate::layout::save_config(d).map_err(|e| e.to_string())?;
         }
-        // direct-check [OUTPUT]: a whole frame of the output drawn the old way (read back)
-        // and straight into a monitor buffer (copied on the GPU, read through its dma-buf):
-        // how many pixels differ and by how much. 0: the monitor shows exactly the same.
+        // direct-check [OUTPUT [ROT [hdr]]]: a whole frame of the output drawn the old way
+        // (read back, turned and made PQ 10-bit on the CPU as monitors.rs does) and straight
+        // into a monitor buffer (on the GPU, read through its dma-buf), as for a monitor turned
+        // by ROT, in HDR if asked: how many pixels differ and by how much (10-bit: in codes of
+        // 1023). 0: the monitor shows exactly the same.
         "direct-check" => {
             let oi = rest.first().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let rot: u16 = rest.get(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+            if ![0, 90, 180, 270].contains(&rot) {
+                return Err("ROT: 0, 90, 180 or 270".into());
+            }
+            let hdr = rest.get(2).is_some_and(|v| *v == "hdr");
             let (id, pw, ph) = d.outputs.get(oi).map(|o| (o.id, o.pw, o.ph)).ok_or("no such output")?;
+            let (qw, qh) = crate::monitors::rot_dims(pw, ph, rot);
             let mut g = d.gpu.take().ok_or("no GPU renderer")?;
             let res = (|| -> Result<String, String> {
-                let ex = g.scan_export(id, pw, ph, 1)?;
+                let ex = g.scan_export(id, qw, qh, 1, rot, hdr)?;
                 let full = crate::geom::Rect::new(0, 0, pw, ph);
                 let mut dmg = crate::geom::Damage::default();
                 dmg.add(full);
                 let mut px = vec![0u32; (pw * ph) as usize];
                 let mut cv = crate::render::Canvas { px: &mut px, w: pw, h: ph, stride: pw as usize };
                 g.render(d, oi, &mut cv, &dmg)?;
+                let mut want = vec![0u32; (qw * qh) as usize];
+                unsafe { crate::monitors::copy_out(&px, pw, ph, full, rot, want.as_mut_ptr() as *mut u8, qw as usize * 4, hdr) };
                 g.render_scan(d, oi, pw, ph, &dmg, 0, &[full])?;
-                let got = g.scan_peek(id, 0, pw, ph)?;
+                let got = g.scan_peek(id, 0, qw, qh)?;
                 g.scan_free(id);
                 let (mut n, mut worst) = (0usize, 0u32);
-                for (a, b) in px.iter().zip(&got) {
-                    if a != b {
+                let (mask, chans): (u32, &[(u32, u32)]) = if hdr { (0x3fff_ffff, &[(0, 1023), (10, 1023), (20, 1023)]) } else { (!0, &[(0, 255), (8, 255), (16, 255), (24, 255)]) };
+                for (a, b) in want.iter().zip(&got) {
+                    if a & mask != b & mask {
                         n += 1;
-                        for sh in [0, 8, 16, 24] {
-                            worst = worst.max(((a >> sh) & 255).abs_diff((b >> sh) & 255));
+                        for &(sh, m) in chans {
+                            worst = worst.max(((a >> sh) & m).abs_diff((b >> sh) & m));
                         }
                     }
                 }
-                Ok(format!("output {} {}x{} stride {} pixels differing {} of {} worst channel diff {}\n", oi, pw, ph, ex[0].stride, n, px.len(), worst))
+                Ok(format!("output {} {}x{} as {}x{} turned {} {} stride {} pixels differing {} of {} worst channel diff {}\n", oi, pw, ph, qw, qh, rot, if hdr { "HDR" } else { "SDR" }, ex[0].stride, n, want.len(), worst))
             })();
             d.gpu = Some(g);
             out.push_str(&res?);
