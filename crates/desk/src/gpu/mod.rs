@@ -53,8 +53,12 @@ const SPV_LW_SEG_VERT: &[u8] = include_bytes!("../../../../shaders/spv/lw_seg.ve
 const SPV_LW_SEG_FRAG: &[u8] = include_bytes!("../../../../shaders/spv/lw_seg.frag.spv");
 /// Live wallpaper: the most segments one frame draws into a trail image (16 bytes each).
 const MAX_SEGS: u64 = 65536;
-/// Descriptor sets: three per output plus one per surface and window frame.
-const MAX_SETS: u32 = 4096;
+/// Descriptor sets: three per output plus one per surface and window frame — so a few per
+/// window. At 4096 the pool ran dry around ~1800 windows and the renderer fell back to the CPU
+/// (render.rs: render_output); 65536 keeps the GPU path to tens of thousands of windows. The
+/// pool reserves this many sets up front, which is a few MB — cheap next to the per-window
+/// buffers.
+const MAX_SETS: u32 = 65536;
 
 /// ui.vert `Inst`: 12 vec4.
 const INST_SIZE: u64 = 12 * 16;

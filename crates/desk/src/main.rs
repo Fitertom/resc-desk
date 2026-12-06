@@ -175,6 +175,13 @@ fn main() {
         i += 2;
     }
     sys::ignore_sigpipe();
+    // Raise the open-file limit to the hard cap: the compositor holds one fd per Wayland
+    // client plus fds for their buffers, so the shell's default soft limit of 1024 blocks new
+    // windows after a few hundred. Children we spawn inherit the raised limit.
+    match sys::raise_file_limit() {
+        Ok((soft, hard)) => println!("open files: soft {soft}, hard {hard}"),
+        Err(e) => eprintln!("could not raise open-file limit: {e}"),
+    }
     font::init();
 
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| {

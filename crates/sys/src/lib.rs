@@ -51,6 +51,12 @@ pub mod ffi {
         pub it_interval: timespec,
         pub it_value: timespec,
     }
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    pub struct rlimit {
+        pub rlim_cur: u64,
+        pub rlim_max: u64,
+    }
     /// glibc `struct sigaction` (x86_64 / aarch64): handler, 128-byte mask, flags, restorer.
     #[repr(C)]
     pub struct sigaction_t {
@@ -78,6 +84,7 @@ pub mod ffi {
     pub const MFD_CLOEXEC: u32 = 1;
     pub const MFD_ALLOW_SEALING: u32 = 2;
     pub const CLOCK_MONOTONIC: i32 = 1;
+    pub const RLIMIT_NOFILE: i32 = 7;
     pub const TFD_NONBLOCK: i32 = 0o4000;
     pub const TFD_CLOEXEC: i32 = 0o2000000;
     pub const LOCK_EX: i32 = 2;
@@ -107,6 +114,8 @@ pub mod ffi {
         pub fn timerfd_create(clock: i32, flags: i32) -> i32;
         pub fn timerfd_settime(fd: i32, flags: i32, new: *const itimerspec, old: *mut itimerspec) -> i32;
         pub fn clock_gettime(clk: i32, ts: *mut timespec) -> i32;
+        pub fn getrlimit(resource: i32, rlim: *mut rlimit) -> i32;
+        pub fn setrlimit(resource: i32, rlim: *const rlimit) -> i32;
         pub fn flock(fd: i32, op: i32) -> i32;
         pub fn signal(sig: i32, handler: usize) -> usize;
         pub fn sigaction(sig: i32, act: *const sigaction_t, old: *mut sigaction_t) -> i32;
@@ -120,6 +129,27 @@ pub mod ffi {
         pub fn signalfd(fd: i32, mask: *const [u64; 16], flags: i32) -> i32;
         pub fn socket(domain: i32, ty: i32, proto: i32) -> i32;
         pub fn bind(fd: i32, addr: *const c_void, len: u32) -> i32;
+    }
+}
+
+/// Raise this process's open-file soft limit (RLIMIT_NOFILE) to its hard limit. A compositor
+/// holds one fd per Wayland client connection plus fds for their buffers, so the shell's
+/// default soft limit of 1024 is reached after a few hundred windows and new clients can no
+/// longer connect. Best-effort: returns the (soft, hard) now in force. Children we spawn
+/// inherit the raised soft limit.
+pub fn raise_file_limit() -> io::Result<(u64, u64)> {
+    unsafe {
+        let mut rl = ffi::rlimit::default();
+        if ffi::getrlimit(ffi::RLIMIT_NOFILE, &mut rl) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if rl.rlim_cur < rl.rlim_max {
+            rl.rlim_cur = rl.rlim_max;
+            if ffi::setrlimit(ffi::RLIMIT_NOFILE, &rl) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok((rl.rlim_cur, rl.rlim_max))
     }
 }
 

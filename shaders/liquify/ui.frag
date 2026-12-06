@@ -23,6 +23,12 @@ vec3 videoLook(vec3 c) {
 
 layout(constant_id = 0) const int KIND = 0;
 
+// Saturation of the backdrop under frosted glass (the web's liquid-glass `saturate(...)`). The
+// backdrop is the captured composite below, so a window's glass over another window's glass
+// applies this again: the boost compounds with each stacked layer. 1.6 (the web value) burns
+// out quickly when windows pile up; keep it modest so a stack stays legible.
+const float GLASS_SAT = 1.2;
+
 layout(push_constant) uniform PC {
     vec2 screen;
     float bgAspect;
@@ -136,7 +142,7 @@ vec3 wallFrost(vec2 px) {
                   + texture(uWall, uv + vec2(-o.x, o.y)).rgb + texture(uWall, uv + vec2(o.x, o.y)).rgb);
     }
     float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    return clamp((lum + (c - lum) * 1.6) * 1.02, 0.0, 1.0);
+    return clamp((lum + (c - lum) * GLASS_SAT) * 1.02, 0.0, 1.0);
 }
 
 vec3 frost(vec2 px) {
