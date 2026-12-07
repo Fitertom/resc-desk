@@ -2186,7 +2186,9 @@ impl Gpu {
                     let s = xf.scale as f32;
                     // Its shadow on what it rises over, growing as it comes up.
                     if f.shadow > 0.01 {
-                        let op = GlassOp { rect: xf.r(f.rect), radii: [f.radius as f32 * s; 4], before: draws.len(), shadow_only: Some(f.shadow), ..Default::default() };
+                        // Only on the part that was covered (the rest of the window is in sight).
+                        let clip = f.shadow_clip.map(|c| xf.r(c));
+                        let op = GlassOp { rect: xf.r(f.rect), radii: [f.radius as f32 * s; 4], before: draws.len(), shadow_only: Some(f.shadow), clip, ..Default::default() };
                         zones.push((op.rect.inflate(m_px), op.cover));
                         win_ops.push(op);
                     }

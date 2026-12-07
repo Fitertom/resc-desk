@@ -98,7 +98,24 @@ pub fn copy(d: &mut Desk, ck: CKey, id: ObjId, buffer: ObjId, with_damage: bool)
         return;
     };
     let after_frame = if with_damage { d.output_index(out).map(|i| d.outputs[i].frames) } else { None };
+    // Read: frames of ours from now on, a game's buffer straight on the monitor or not (the
+    // first one drawn whole).
+    let now = d.now_ms().max(1);
+    if let Some(i) = d.output_index(out) {
+        let o = &mut d.outputs[i];
+        if !captured(now, o.captured_at) {
+            let r = o.rect();
+            o.damage.add(r);
+        }
+        o.captured_at = now;
+        o.wants_frame = true;
+    }
     d.screencopy.push(Pending { client: ck, obj: id, out, rect, buffer, after_frame });
+}
+
+/// A stream reads the output (it asked within the last second).
+pub fn captured(now: u32, at: u32) -> bool {
+    at != 0 && now.wrapping_sub(at) < 1000
 }
 
 /// The frame object was destroyed: forget its pending copy.
@@ -185,14 +202,17 @@ pub fn setup_portal(d: &mut Desk) {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(&path, PORTALS_CONF);
         }
-        // No output picker yet: the portal shares the main monitor without asking
-        // (change output_name there to share another one).
+        // What to share is picked on the screen (sharepick.rs: `resc-desk share-pick` is the
+        // portal's chooser). A config of ours from before the picker (the main monitor, no
+        // asking) is written again; one of the user's own is left alone.
         let wlr = format!("{cfg}/xdg-desktop-portal-wlr");
         let path = format!("{wlr}/config");
-        if !std::path::Path::new(&path).exists() && !d.outputs.is_empty() {
-            let main = d.outputs[crate::monitors::primary_index(d).min(d.outputs.len() - 1)].name.clone();
+        let old = std::fs::read_to_string(&path).ok();
+        let ours_before = old.as_ref().is_some_and(|s| s.starts_with("# Written by resc-desk.") && !s.contains("share-pick"));
+        if old.is_none() || ours_before {
+            let exe = crate::update::exe_path().map(|p| p.display().to_string()).unwrap_or_else(|_| "resc-desk".into());
             let _ = std::fs::create_dir_all(&wlr);
-            let _ = std::fs::write(&path, format!("# Written by resc-desk.\n[screencast]\nchooser_type=none\noutput_name={main}\nmax_fps=60\n"));
+            let _ = std::fs::write(&path, format!("# Written by resc-desk.\n[screencast]\nchooser_type=dmenu\nchooser_cmd={exe} share-pick\nmax_fps=60\n"));
         }
     }
     d.spawn(

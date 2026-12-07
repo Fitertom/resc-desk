@@ -660,6 +660,9 @@ pub fn scanout_check(d: &Desk, oi: usize, cursor_max: (i32, i32)) -> Result<(SKe
         _ => false,
     });
     let i = main.ok_or("no fullscreen window here")?;
+    if crate::screencopy::captured(d.now_ms(), o.captured_at) {
+        return Err("a stream reads the monitor (screencopy): frames of ours");
+    }
     for it in &items[i + 1..] {
         match it.elem {
             Elem::Overlays | Elem::Cursor => {}
@@ -794,7 +797,7 @@ pub fn layer_extents(d: &Desk, oi: usize) -> [Vec<Rect>; 2] {
             _ => {}
         }
     }
-    if d.calib.is_some() || crate::snip::active(d) {
+    if d.calib.is_some() || crate::snip::active(d) || crate::sharepick::active(d) {
         ext[1].push(xf.r(o.rect()));
     }
     if let Some(r) = crate::osd::rect(d).filter(|r| r.overlaps(&o.rect())) {
@@ -1093,11 +1096,13 @@ pub fn cursor_rect(d: &Desk) -> Rect {
 }
 
 fn pointer_rect(d: &Desk) -> Rect {
-    if d.seat.cursor_hidden || d.outputs.is_empty() || crate::snip::hides_cursor(d) {
+    let own = crate::snip::owns_cursor(d);
+    if (d.seat.cursor_hidden && !own) || d.outputs.is_empty() || crate::snip::hides_cursor(d) {
         return Rect::default();
     }
     let (x, y) = (d.seat.x as i32, d.seat.y as i32);
-    if let Some(sk) = d.seat.cursor_surface {
+    let shape = cursor_shape(d);
+    if let Some(sk) = d.seat.cursor_surface.filter(|_| !own) {
         if let Some(s) = d.surfaces.get(sk) {
             if s.buffer.is_some() {
                 let (hx, hy) = d.seat.cursor_hotspot;
@@ -1108,12 +1113,17 @@ fn pointer_rect(d: &Desk) -> Rect {
     }
     // The theme's cursor at the scale of the output it is on.
     let s = d.output_at(d.seat.x, d.seat.y).and_then(|o| d.outputs.get(o)).map_or(1.0, |o| o.scale);
-    if let Some((img, k)) = theme_cursor(d.seat.cursor_shape, s) {
+    if let Some((img, k)) = theme_cursor(shape, s) {
         let (w, h) = ((img.w as f64 * k / s).ceil() as i32, (img.h as f64 * k / s).ceil() as i32);
         let (hx, hy) = ((img.xhot as f64 * k / s).round() as i32, (img.yhot as f64 * k / s).round() as i32);
         return Rect::new(x - hx, y - hy, w + 1, h + 1);
     }
-    shell::cursor_shape_rect(d.seat.cursor_shape, x, y)
+    shell::cursor_shape_rect(shape, x, y)
+}
+
+/// The pointer's shape (cursor-shape-v1): a crosshair while picking a snip.
+fn cursor_shape(d: &Desk) -> u32 {
+    if crate::snip::owns_cursor(d) { 8 } else { d.seat.cursor_shape }
 }
 
 /// The theme's image for `shape` on an output at `scale`, and how much to scale it (its
@@ -1132,13 +1142,17 @@ fn draw_cursor(d: &Desk, xf: Xf, cv: &mut Canvas, clip: Rect) {
     if let Some((ik, ir)) = crate::dnd::icon_rect(d) {
         draw_surface(d, ik, cv, clip, xf.r(ir));
     }
-    if let Some(sk) = d.seat.cursor_surface {
+    if pointer_rect(d).is_empty() {
+        return;
+    }
+    if let Some(sk) = d.seat.cursor_surface.filter(|_| !crate::snip::owns_cursor(d)) {
         let r = xf.r(pointer_rect(d));
         draw_surface(d, sk, cv, clip, r);
         return;
     }
     let (x, y) = (d.seat.x as i32, d.seat.y as i32);
-    if let Some((img, k)) = theme_cursor(d.seat.cursor_shape, xf.scale) {
+    let shape = cursor_shape(d);
+    if let Some((img, k)) = theme_cursor(shape, xf.scale) {
         let (px, py) = (xf.fx(d.seat.x) as f64, xf.fy(d.seat.y) as f64);
         let dst = Rect::new(
             (px - img.xhot as f64 * k).round() as i32,
@@ -1149,7 +1163,7 @@ fn draw_cursor(d: &Desk, xf: Xf, cv: &mut Canvas, clip: Rect) {
         cv.blit(clip, dst, &img.px, img.w as usize, Rect::new(0, 0, img.w, img.h), false, 255);
         return;
     }
-    if shell::draw_cursor_shape(d.seat.cursor_shape, x, y, xf, cv, clip) {
+    if shell::draw_cursor_shape(shape, x, y, xf, cv, clip) {
         return;
     }
     let s = xf.scale;

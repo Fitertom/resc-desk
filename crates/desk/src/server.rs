@@ -811,6 +811,67 @@ fn dispatch(d: &mut Desk, ck: CKey, h: wl::wire::MsgHdr, iface: Iface, ver: u32)
             zwlr_screencopy_frame_v1::Request::Copy { buffer } => crate::screencopy::copy(d, ck, id, buffer, false),
             zwlr_screencopy_frame_v1::Request::CopyWithDamage { buffer } => crate::screencopy::copy(d, ck, id, buffer, true),
         },
+        // ext-image-copy-capture and friends (capture.rs): screen sharing by the portal,
+        // monitors, windows and every monitor at once.
+        Iface::ExtForeignToplevelListV1 => match parse!(d, ck, h, ext_foreign_toplevel_list_v1) {
+            ext_foreign_toplevel_list_v1::Request::Stop => crate::capture::list_stop(d, ck, id),
+            ext_foreign_toplevel_list_v1::Request::Destroy => {
+                crate::capture::list_gone(d, ck, id);
+                destroy_obj(d, ck, id);
+            }
+        },
+        Iface::ExtForeignToplevelHandleV1 => {
+            let ext_foreign_toplevel_handle_v1::Request::Destroy = parse!(d, ck, h, ext_foreign_toplevel_handle_v1);
+            crate::capture::handle_gone(d, ck, id);
+            destroy_obj(d, ck, id);
+        }
+        Iface::ExtOutputImageCaptureSourceManagerV1 => match parse!(d, ck, h, ext_output_image_capture_source_manager_v1) {
+            ext_output_image_capture_source_manager_v1::Request::CreateSource { source, output } => {
+                let data = crate::capture::source_for_output(d, ck, output);
+                new_obj(d, ck, source, Iface::ExtImageCaptureSourceV1, 1, data);
+            }
+            ext_output_image_capture_source_manager_v1::Request::Destroy => destroy_obj(d, ck, id),
+        },
+        Iface::ExtForeignToplevelImageCaptureSourceManagerV1 => match parse!(d, ck, h, ext_foreign_toplevel_image_capture_source_manager_v1) {
+            ext_foreign_toplevel_image_capture_source_manager_v1::Request::CreateSource { source, toplevel_handle } => {
+                let data = crate::capture::source_for_toplevel(d, ck, toplevel_handle);
+                new_obj(d, ck, source, Iface::ExtImageCaptureSourceV1, 1, data);
+            }
+            ext_foreign_toplevel_image_capture_source_manager_v1::Request::Destroy => destroy_obj(d, ck, id),
+        },
+        Iface::ExtImageCaptureSourceV1 => {
+            let ext_image_capture_source_v1::Request::Destroy = parse!(d, ck, h, ext_image_capture_source_v1);
+            destroy_obj(d, ck, id);
+        }
+        Iface::ExtImageCopyCaptureManagerV1 => match parse!(d, ck, h, ext_image_copy_capture_manager_v1) {
+            ext_image_copy_capture_manager_v1::Request::CreateSession { session, source, options: _ } => crate::capture::create_session(d, ck, session, 1, source),
+            ext_image_copy_capture_manager_v1::Request::CreatePointerCursorSession { session, .. } => {
+                // No pointer pictures apart: the pointer is in the picture.
+                new_obj(d, ck, session, Iface::ExtImageCopyCaptureCursorSessionV1, 1, Data::None);
+            }
+            ext_image_copy_capture_manager_v1::Request::Destroy => destroy_obj(d, ck, id),
+        },
+        Iface::ExtImageCopyCaptureCursorSessionV1 => match parse!(d, ck, h, ext_image_copy_capture_cursor_session_v1) {
+            ext_image_copy_capture_cursor_session_v1::Request::GetCaptureSession { session } => {
+                if new_obj(d, ck, session, Iface::ExtImageCopyCaptureSessionV1, 1, Data::None) {
+                    ext_image_copy_capture_session_v1::evt::stopped(&mut d.clients[ck].conn, session);
+                }
+            }
+            ext_image_copy_capture_cursor_session_v1::Request::Destroy => destroy_obj(d, ck, id),
+        },
+        Iface::ExtImageCopyCaptureSessionV1 => match parse!(d, ck, h, ext_image_copy_capture_session_v1) {
+            ext_image_copy_capture_session_v1::Request::CreateFrame { frame } => crate::capture::create_frame(d, ck, id, frame, 1),
+            ext_image_copy_capture_session_v1::Request::Destroy => destroy_obj(d, ck, id),
+        },
+        Iface::ExtImageCopyCaptureFrameV1 => match parse!(d, ck, h, ext_image_copy_capture_frame_v1) {
+            ext_image_copy_capture_frame_v1::Request::AttachBuffer { buffer } => crate::capture::attach(d, ck, id, buffer),
+            ext_image_copy_capture_frame_v1::Request::DamageBuffer { .. } => {}
+            ext_image_copy_capture_frame_v1::Request::Capture => crate::capture::capture(d, ck, id),
+            ext_image_copy_capture_frame_v1::Request::Destroy => {
+                crate::capture::frame_gone(d, ck, id);
+                destroy_obj(d, ck, id);
+            }
+        },
         // linux-dmabuf (dmabuf.rs): GPU buffers.
         Iface::ZwpLinuxDmabufV1 => match parse!(d, ck, h, zwp_linux_dmabuf_v1) {
             zwp_linux_dmabuf_v1::Request::Destroy => destroy_obj(d, ck, id),
@@ -949,6 +1010,10 @@ pub fn advertised_globals(d: &mut Desk) {
         (ZwpRelativePointerManagerV1, 1),
         (WpSinglePixelBufferManagerV1, 1),
         (ZwlrScreencopyManagerV1, 3),
+        (ExtForeignToplevelListV1, 1),
+        (ExtOutputImageCaptureSourceManagerV1, 1),
+        (ExtForeignToplevelImageCaptureSourceManagerV1, 1),
+        (ExtImageCopyCaptureManagerV1, 1),
     ] {
         d.add_global(i, v, None);
     }
@@ -973,6 +1038,10 @@ fn bind(d: &mut Desk, ck: CKey, name: u32, nid: wl::NewIdDyn) {
         None => Data::None,
     };
     if !new_obj(d, ck, id, g.iface, ver, data) {
+        return;
+    }
+    if g.iface == Iface::ExtForeignToplevelListV1 {
+        crate::capture::list_bound(d, ck, id);
         return;
     }
     let c = &mut d.clients[ck];

@@ -1,7 +1,7 @@
 //! Live wallpaper «Частицы», after a Wallpaper Engine one (`main.js`: gravity particles):
 //! 2000 particles pulled toward the pointer, each leaving a 1 px trail that fades by a fifth
-//! every frame; a click on the desktop throws them away from it for a moment (gravity ×−5
-//! for 50 ms). The physics is the script's, at its 60 steps a second, on the CPU (2000
+//! every frame; a click (on the desktop or a window) throws them away from it for a moment
+//! (gravity ×−5 for 50 ms). The physics is the script's, at its 60 steps a second, on the CPU (2000
 //! particles are nothing); the trails live on the GPU (gpu.rs: a trail image per output,
 //! lw_solid.frag fades it, lw_seg.vert/.frag draw this step's moves into it, the background
 //! is that image). Across every monitor at once, in desktop (logical) px.
@@ -97,10 +97,6 @@ impl Live {
     }
 }
 
-pub fn active(d: &Desk) -> bool {
-    d.live.is_some()
-}
-
 /// On or off (`ctl livewall`, the settings); the frame is drawn whole again.
 pub fn set(d: &mut Desk, on: bool, on_picture: bool) {
     if on && d.gpu.is_none() {
@@ -114,7 +110,7 @@ pub fn set(d: &mut Desk, on: bool, on_picture: bool) {
     d.damage_all();
 }
 
-/// A click on the desktop: the particles are thrown away from the pointer for a moment.
+/// A click anywhere: the particles are thrown away from the pointer for a moment.
 pub fn click(d: &mut Desk) {
     if let Some(l) = d.live.as_mut() {
         l.pulse = CLICK_S;

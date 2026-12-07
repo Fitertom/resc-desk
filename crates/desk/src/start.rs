@@ -154,11 +154,40 @@ fn searching(d: &Desk) -> bool {
     !d.start_field.is_empty()
 }
 
+/// The same keys on the other layout (ЙЦУКЕН ↔ QWERTY): «ыеуфь» is «steam» typed with
+/// the Russian layout on, «ntktuhfv» is «телеграм» with the English one.
+const LAYOUT: [(char, char); 33] = [
+    ('й', 'q'), ('ц', 'w'), ('у', 'e'), ('к', 'r'), ('е', 't'), ('н', 'y'), ('г', 'u'), ('ш', 'i'), ('щ', 'o'), ('з', 'p'), ('х', '['),
+    ('ъ', ']'), ('ф', 'a'), ('ы', 's'), ('в', 'd'), ('а', 'f'), ('п', 'g'), ('р', 'h'), ('о', 'j'), ('л', 'k'), ('д', 'l'), ('ж', ';'),
+    ('э', '\''), ('я', 'z'), ('ч', 'x'), ('с', 'c'), ('м', 'v'), ('и', 'b'), ('т', 'n'), ('ь', 'm'), ('б', ','), ('ю', '.'), ('ё', '`'),
+];
+
+/// `q` (lowercase) as typed on the other layout; None when it has nothing to turn.
+fn other_layout(q: &str) -> Option<String> {
+    let mut turned = false;
+    let s: String = q
+        .chars()
+        .map(|c| match LAYOUT.iter().find(|(ru, en)| *ru == c || *en == c) {
+            Some((ru, en)) => {
+                turned = true;
+                if *ru == c { *en } else { *ru }
+            }
+            None => c,
+        })
+        .collect();
+    turned.then_some(s)
+}
+
+/// The apps whose name has the query in it, as typed or on the other layout (the layout
+/// forgotten); those starting with it first.
 fn filtered_apps(d: &Desk) -> Vec<usize> {
     let q = d.start_field.text().to_lowercase();
-    let mut v: Vec<usize> = (0..d.apps.len()).filter(|i| q.is_empty() || d.apps[*i].name.to_lowercase().contains(&q)).collect();
+    let qs: Vec<String> = std::iter::once(q.clone()).chain(other_layout(&q)).collect();
+    let names: Vec<String> = d.apps.iter().map(|a| a.name.to_lowercase()).collect();
+    let mut v: Vec<usize> = (0..d.apps.len()).filter(|i| q.is_empty() || qs.iter().any(|q| names[*i].contains(q.as_str()))).collect();
     if !q.is_empty() {
-        v.sort_by_key(|i| !d.apps[*i].name.to_lowercase().starts_with(&q));
+        // As typed before the other layout, then those starting with it.
+        v.sort_by_key(|i| (!names[*i].contains(q.as_str()), !qs.iter().any(|q| names[*i].starts_with(q.as_str()))));
     }
     v
 }
@@ -772,4 +801,18 @@ pub fn key(d: &mut Desk, oi: usize, code: u32) {
     }
     reveal(d, oi);
     damage(d);
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::other_layout;
+
+    #[test]
+    fn turns_both_ways() {
+        assert_eq!(other_layout("ыеуфь").as_deref(), Some("steam"));
+        assert_eq!(other_layout("steam").as_deref(), Some("ыеуфь"));
+        assert_eq!(other_layout("ntktuhfv").as_deref(), Some("телеграм"));
+        assert_eq!(other_layout("сркщьу").as_deref(), Some("chrome"));
+        assert_eq!(other_layout("123 -"), None);
+    }
 }

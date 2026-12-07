@@ -84,7 +84,7 @@ pub fn surface_gone(d: &mut Desk, sk: SKey) {
 
 /// A shell panel or menu is open over the windows: the mouse is the shell's.
 fn shell_busy(d: &Desk) -> bool {
-    d.overlay.start_menu.is_some() || d.overlay.switcher.is_some() || crate::taskview::is_open(d) || d.tray.fly.is_some() || d.clip.open.is_some() || d.mons.panel.is_some()
+    crate::snip::active(d) || crate::sharepick::active(d) || d.overlay.start_menu.is_some() || d.overlay.switcher.is_some() || crate::taskview::is_open(d) || d.tray.fly.is_some() || d.clip.open.is_some() || d.mons.panel.is_some()
 }
 
 /// Each constraint in force or not, as things are now; the clients told when that changes.

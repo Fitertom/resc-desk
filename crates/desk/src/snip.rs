@@ -1,7 +1,10 @@
 //! Win+Shift+S: a snip of the screen to the clipboard. At the press the screens freeze as
 //! they are (videos, games, everything stops for the eye): a drag over the still picture
-//! picks the area (the rest dims), letting go copies it as a PNG and ends; Esc or a right
-//! click cancels. No buttons, no editor, nothing saved.
+//! picks the area (the rest dims), letting go copies it as a PNG and ends; a right click
+//! takes the window under the pointer whole (outlined while the pointer is on it; on the
+//! desktop or the taskbar: that monitor); Esc or the middle button cancels. No buttons, no
+//! editor, nothing saved. The pointer shows as a crosshair over the still picture, whatever
+//! the program under it had made of it (a game hides it or holds it: let go while picking).
 //!
 //! The freeze: the cursor goes for one frame, and once every monitor has shown that frame
 //! their pixels are read (the GPU's frames: games and video included) and shown in place of
@@ -32,6 +35,9 @@ pub struct Snip {
     freezing: Option<(Vec<u64>, u64)>,
     /// The screens as they were, per output: shown while picking, cut from at the end.
     frozen: Vec<Option<Frozen>>,
+    /// What a right click would take now (logical): the window under the pointer, or its
+    /// monitor.
+    hover: Option<Rect>,
 }
 
 pub fn toggle(d: &mut Desk) {
@@ -40,7 +46,7 @@ pub fn toggle(d: &mut Desk) {
         return;
     }
     let frames = d.outputs.iter().map(|o| o.frames).collect();
-    d.snip = Snip { on: false, from: None, to: (d.seat.x, d.seat.y), freezing: Some((frames, sys::now_ns())), frozen: Vec::new() };
+    d.snip = Snip { on: false, from: None, to: (d.seat.x, d.seat.y), freezing: Some((frames, sys::now_ns())), frozen: Vec::new(), hover: None };
     // Only the cursor goes now; everything else is read as it is.
     let c = crate::render::cursor_rect(d);
     d.damage(c.inflate(2));
@@ -60,9 +66,42 @@ pub fn hides_cursor(d: &Desk) -> bool {
     d.snip.freezing.is_some()
 }
 
+/// Picking: the pointer is ours (a crosshair), not the picture the program under it set.
+pub fn owns_cursor(d: &Desk) -> bool {
+    d.snip.on
+}
+
 pub fn cancel(d: &mut Desk) {
+    crate::input::damage_cursor(d);
     d.snip = Snip::default();
     d.damage_all();
+    crate::input::damage_cursor(d);
+}
+
+/// What a right click at (x, y) takes: the window there (its frame), or the monitor.
+fn pick_at(d: &Desk, x: f64, y: f64) -> Option<Rect> {
+    let screens = d.outputs.iter().map(|o| o.rect()).reduce(|a, b| a.union(&b))?;
+    let win = crate::wm::hit_test(d, x, y)
+        .map(|(wk, _)| wk)
+        .filter(|wk| !d.windows[*wk].desktop())
+        .and_then(|wk| crate::wm::frame_rect(d, wk))
+        .map(|r| r.intersect(&screens))
+        .filter(|r| r.w >= 2 && r.h >= 2);
+    win.or_else(|| d.output_at(x, y).map(|oi| d.outputs[oi].rect()))
+}
+
+/// The pointer moved while picking with no drag: the outline goes to what is under it.
+pub fn hover(d: &mut Desk, x: f64, y: f64) {
+    if !d.snip.on || d.snip.from.is_some() {
+        return;
+    }
+    let new = pick_at(d, x, y);
+    if new != d.snip.hover {
+        for r in [d.snip.hover, new].into_iter().flatten() {
+            d.damage(r.inflate(4));
+        }
+        d.snip.hover = new;
+    }
 }
 
 fn area(s: &Snip) -> Option<Rect> {
@@ -84,10 +123,21 @@ pub fn key(d: &mut Desk, code: u32, pressed: bool) -> bool {
     true
 }
 
-/// A press while snipping (true: taken). The left button starts the area, others cancel.
+/// A press while snipping (true: taken). The left button starts the area, the right one
+/// takes the window under the pointer, others cancel.
 pub fn press(d: &mut Desk, button: u32) -> bool {
     if !active(d) {
         return false;
+    }
+    if button == crate::input::BTN_RIGHT && d.snip.from.is_none() {
+        // (Still reading the screens: a few ms, the click is let go.)
+        if d.snip.on {
+            if let Some(r) = pick_at(d, d.seat.x, d.seat.y) {
+                take(d, r);
+            }
+            cancel(d);
+        }
+        return true;
     }
     if button != crate::input::BTN_LEFT {
         cancel(d);
@@ -150,6 +200,7 @@ pub fn process(d: &mut Desk, b: &mut dyn Backend) {
     d.snip.frozen = (0..d.outputs.len()).map(|oi| b.read_pixels(d, oi).map(|(px, w, h)| Frozen { px, w, h })).collect();
     d.snip.freezing = None;
     d.snip.on = true;
+    d.snip.hover = if d.snip.from.is_none() { pick_at(d, d.seat.x, d.seat.y) } else { None };
     d.damage_all();
     crate::input::damage_cursor(d);
 }
@@ -214,6 +265,20 @@ pub fn draw(d: &Desk, oi: usize, xf: Xf, cv: &mut Canvas, clip: Rect) {
     let dim = argb(110, 0, 0, 0);
     let Some(a) = area(&d.snip).filter(|a| a.overlaps(&o)) else {
         cv.fill(clip, xf.r(o), dim);
+        // No drag yet: what a right click would take, outlined.
+        if let Some(h) = d.snip.hover.filter(|h| d.snip.from.is_none() && h.overlaps(&o)) {
+            let ph = xf.r(h);
+            let t = (2.0 * xf.scale).round().max(2.0) as i32;
+            let line = argb(220, 255, 255, 255);
+            for r in [
+                Rect::new(ph.x, ph.y, ph.w, t),
+                Rect::new(ph.x, ph.y1() - t, ph.w, t),
+                Rect::new(ph.x, ph.y + t, t, ph.h - 2 * t),
+                Rect::new(ph.x1() - t, ph.y + t, t, ph.h - 2 * t),
+            ] {
+                cv.fill(clip, r, line);
+            }
+        }
         return;
     };
     // Dim around the area: above, below, left, right.

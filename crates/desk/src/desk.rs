@@ -120,6 +120,8 @@ pub struct Desk {
     pub pending_screenshot: Option<String>,
     /// Screen copies waiting for pixels (screencopy.rs).
     pub screencopy: Vec<crate::screencopy::Pending>,
+    /// ext-image-copy-capture and the toplevel lists (capture.rs).
+    pub capture: crate::capture::State,
     pub display_cfg: crate::layout::DisplayConfig,
     /// Logical px per millimetre of the monitor plane, and the plane origin (mm).
     pub mm_k: f64,
@@ -127,6 +129,8 @@ pub struct Desk {
     pub calib: Option<crate::layout::Calib>,
     /// Win+Shift+S (snip.rs).
     pub snip: crate::snip::Snip,
+    /// Picking what a stream shares (sharepick.rs).
+    pub share: crate::sharepick::State,
     /// The volume keys' slider (osd.rs).
     pub osd: crate::osd::Osd,
     /// Logical crop for the next "all" screenshot (IPC).
@@ -320,6 +324,7 @@ impl Desk {
             damage: Default::default(),
             frame_pending: false,
             wants_frame: true,
+            captured_at: 0,
             hw_cursor: false,
             cursor_dirty: false,
             last_frame_ns: 0,

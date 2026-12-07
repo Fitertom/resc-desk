@@ -46,6 +46,8 @@ mod server;
 mod settings;
 mod mousepic;
 mod screencopy;
+mod capture;
+mod sharepick;
 mod shell;
 mod shm;
 mod snip;
@@ -116,6 +118,10 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("ctl") {
         std::process::exit(ipc::ctl(&args[2..]));
+    }
+    // The screen-sharing portal's chooser (sharepick.rs).
+    if args.get(1).map(String::as_str) == Some("share-pick") {
+        std::process::exit(sharepick::cli());
     }
     // resc-desk decode IN OUT.png: our JPEG/PNG decoder on a file (checks).
     if args.get(1).map(String::as_str) == Some("decode") && args.len() == 4 {
@@ -259,11 +265,13 @@ fn main() {
         apps_stamp: vec![],
         pending_screenshot: None,
         screencopy: Vec::new(),
+        capture: Default::default(),
         display_cfg: layout::load_config(),
         mm_k: 1.0,
         mm_origin: (0.0, 0.0),
         calib: None,
         snip: Default::default(),
+        share: Default::default(),
         osd: Default::default(),
         shot_crop: None,
         wall: Default::default(),
@@ -357,8 +365,12 @@ fn main() {
             d.spawn(&format!("'{}' files --desktop", exe.to_string_lossy().replace('\'', r"'\''")));
         }
     }
-    // Screen sharing: the portal (started by D-Bus) must find this desktop.
-    screencopy::setup_portal(&mut d);
+    // Screen sharing: the portal (started by D-Bus) must find this desktop. Only for the
+    // session itself: a nested or headless desk (tests, a window on another desktop) would
+    // take the user's portal from the desktop it serves. RESC_PORTAL=1 forces it.
+    if be.name() == "kms" || std::env::var("RESC_PORTAL").is_ok_and(|v| v == "1") {
+        screencopy::setup_portal(&mut d);
+    }
     if be.name() != "headless" {
         bt::autoconnect();
     }
@@ -451,6 +463,8 @@ fn main() {
             }
         }
         screencopy::process(&mut d, be.as_mut());
+        capture::sync(&mut d);
+        capture::process(&mut d, be.as_mut());
         snip::process(&mut d, be.as_mut());
         if let Some(path) = d.pending_screenshot.take() {
             if let Ok(png) = ipc::screenshot(&mut d, be.as_mut(), "all", 1) {

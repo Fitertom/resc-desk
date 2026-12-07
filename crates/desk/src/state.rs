@@ -45,6 +45,20 @@ pub enum Data {
     LayerSurface(SKey),
     Params(Box<crate::dmabuf::Params>),
     ScreencopyFrame(Box<crate::screencopy::FrameInfo>),
+    /// ext-image-capture-source: what it captures (None: nothing, its sessions stop).
+    CaptureSource(Option<crate::capture::Source>),
+    CaptureSession(Box<crate::capture::Session>),
+    CaptureFrame(Box<crate::capture::Frame>),
+    /// ext-foreign-toplevel-list handle.
+    ToplevelHandle(TopRef),
+}
+
+/// What a toplevel handle (capture.rs) stands for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TopRef {
+    Window(WKey),
+    /// Every monitor at once (no window).
+    All,
 }
 
 pub struct Client {
@@ -455,6 +469,9 @@ pub struct Output {
     pub damage: Damage,
     pub frame_pending: bool,
     pub wants_frame: bool,
+    /// When a screencopy client (a stream: the portal, OBS) last asked for its picture (ms,
+    /// `Desk::now_ms`; 0: never): while it reads, no direct scanout (it would read nothing new).
+    pub captured_at: u32,
     /// The pointer is on the monitor's cursor plane (drm.rs): not in our frame, moved by the
     /// card; `cursor_dirty`: it moved or changed since the backend last put it there.
     pub hw_cursor: bool,

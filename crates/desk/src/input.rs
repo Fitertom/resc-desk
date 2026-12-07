@@ -239,6 +239,9 @@ pub fn pointer_motion(d: &mut Desk, x: f64, y: f64, time: u32) {
         }
         Grab::Deco { .. } | Grab::Swallow => {}
         Grab::Dnd => crate::dnd::motion(d, time),
+        // Picking a snip: nothing under the still picture is hovered.
+        Grab::None if crate::snip::active(d) => crate::snip::hover(d, x, y),
+        Grab::None if crate::sharepick::active(d) => crate::sharepick::hover(d, x, y),
         Grab::None => hover(d, time),
     }
     shell::pointer_hover(d);
@@ -367,10 +370,9 @@ pub fn pointer_button(d: &mut Desk, button: u32, pressed: bool, time: u32) {
     if pressed {
         // A click during the start-up animation hurries it on.
         crate::boot::poke(d);
-        // A click on the desktop throws the live wallpaper's particles away for a moment.
-        if crate::livewall::active(d) && matches!(wm::hit_test(d, d.seat.x, d.seat.y), Some((wk, _)) if d.windows[wk].desktop()) {
-            crate::livewall::click(d);
-        }
+        // A click anywhere (the desktop, a window: they show the wallpaper through) throws the
+        // live wallpaper's particles away for a moment; the window gets its click as well.
+        crate::livewall::click(d);
         if d.seat.buttons.contains(&button) {
             return;
         }
@@ -462,7 +464,7 @@ fn first_press(d: &mut Desk, button: u32, time: u32) {
             return;
         }
     }
-    if crate::snip::press(d, button) || shell::overlay_click(d, x, y, button) || shell::taskbar_click(d, x, y, button) {
+    if crate::snip::press(d, button) || crate::sharepick::press(d, button) || shell::overlay_click(d, x, y, button) || shell::taskbar_click(d, x, y, button) {
         d.seat.grab = Grab::Shell;
         set_ptr_focus(d, None);
         return;
@@ -984,7 +986,7 @@ pub fn key(d: &mut Desk, code: u32, pressed: bool, time: u32) {
     } else {
         d.seat.keys.retain(|k| *k != code);
     }
-    if crate::snip::key(d, code, pressed) {
+    if crate::snip::key(d, code, pressed) || crate::sharepick::key(d, code, pressed) {
         return;
     }
     if shell::menu_key(d, code, pressed) {

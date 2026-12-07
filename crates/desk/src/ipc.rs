@@ -54,6 +54,8 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
     let t = d.now_ms();
     match op {
         "ping" => out.push_str("pong\n"),
+        // share-pick begin [windows] [all] | poll | cancel: the screen-sharing picker.
+        "share-pick" => crate::sharepick::ctl(d, &rest, out)?,
         "quit" => d.running = false,
         "restart" => {
             d.restart = true;
