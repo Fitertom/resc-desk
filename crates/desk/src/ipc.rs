@@ -279,6 +279,30 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
                 out.push_str(&format!("selection: {}\n", if own { "compositor (history)" } else { "client" }));
             }
         }
+        // link A SIDE B | unlink A SIDE B | links: the user's passages between monitors
+        // (layout.rs Link), saved at once.
+        "link" | "unlink" => {
+            let (a, side, b) = (arg(0)?, arg(1)?, arg(2)?);
+            let side = crate::layout::Side::from_key(side).ok_or("side: left, right, top or bottom")?;
+            let l = crate::layout::Link { a: a.to_string(), side, b: b.to_string() };
+            if op == "link" {
+                if !crate::layout::add_link(&mut d.display_cfg, l) {
+                    return Err("that passage is there already (or leads to itself)".into());
+                }
+            } else {
+                let had = d.display_cfg.links.len();
+                d.display_cfg.links.retain(|o| !o.same(&l));
+                if d.display_cfg.links.len() == had {
+                    return Err("no such passage".into());
+                }
+            }
+            crate::layout::save_config(d).map_err(|e| e.to_string())?;
+        }
+        "links" => {
+            for l in &d.display_cfg.links {
+                out.push_str(&format!("link {} {} {}\n", l.a, l.side.key(), l.b));
+            }
+        }
         "glue" => {
             d.display_cfg.glue = match rest.first().copied() {
                 Some("on") => true,
@@ -718,6 +742,9 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
             }
             out.push_str(&format!("glue {}
 ", d.display_cfg.glue as u8));
+            for l in &d.display_cfg.links {
+                out.push_str(&format!("link {} {} {}\n", l.a, l.side.key(), l.b));
+            }
             out.push_str(&format!("renderer {}
 ", crate::gpu::renderer()));
             let x = d.xwm.as_ref().map_or("-".to_string(), |x| format!(":{}", x.display));
@@ -729,6 +756,9 @@ fn run(d: &mut Desk, b: &mut dyn Backend, cmd: &str, out: &mut String) -> Result
 ",
                     o.name, o.pw, o.ph, o.refresh_mhz, o.plane[0], o.plane[1], o.plane[2], o.plane[3], o.scale
                 ));
+                // Where it is on the desk (logical px): the pointer's walls and passages.
+                let r = o.rect();
+                out.push_str(&format!("logical {} {} {} {} {}\n", o.name, r.x, r.y, r.w, r.h));
             }
         }
         // wallpaper PATH (the rest of the line, spaces allowed) | default

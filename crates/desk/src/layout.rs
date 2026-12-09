@@ -56,6 +56,75 @@ pub struct DisplayConfig {
     pub anim_slow: bool,
     /// No animations: everything shows at once (the least work for the CPU and GPU).
     pub anim_off: bool,
+    /// The user's own passages between monitors («шлейфы», Параметры → Мониторы).
+    pub links: Vec<Link>,
+}
+
+/// An edge of a monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Side {
+    pub const ALL: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Side::Left => "left",
+            Side::Right => "right",
+            Side::Top => "top",
+            Side::Bottom => "bottom",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Side> {
+        Side::ALL.into_iter().find(|s| s.key() == k)
+    }
+
+    pub fn opposite(self) -> Side {
+        match self {
+            Side::Left => Side::Right,
+            Side::Right => Side::Left,
+            Side::Top => Side::Bottom,
+            Side::Bottom => Side::Top,
+        }
+    }
+
+    /// Left or right: the pointer crosses it moving sideways.
+    pub fn vertical(self) -> bool {
+        matches!(self, Side::Left | Side::Right)
+    }
+}
+
+/// A passage («шлейф»): the pointer leaving monitor `a` through its `side` comes out on
+/// monitor `b` through the opposite edge, and back the same way — wherever the two stand,
+/// across any gap and past any wall. Where another monitor touches that edge, it still
+/// goes there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub a: String,
+    pub side: Side,
+    pub b: String,
+}
+
+impl Link {
+    /// The same passage seen from either end.
+    pub fn same(&self, o: &Link) -> bool {
+        (self.a == o.a && self.side == o.side && self.b == o.b) || (self.a == o.b && self.side == o.side.opposite() && self.b == o.a)
+    }
+}
+
+/// Adds a passage (none twice; none from a monitor to itself).
+pub fn add_link(c: &mut DisplayConfig, l: Link) -> bool {
+    if l.a == l.b || c.links.iter().any(|o| o.same(&l)) {
+        return false;
+    }
+    c.links.push(l);
+    true
 }
 
 /// Calibration mode state (Параметры → Мониторы → Калибровка).
@@ -95,6 +164,7 @@ pub fn load_config() -> DisplayConfig {
         sounds: true,
         anim_slow: false,
         anim_off: false,
+        links: Vec::new(),
     };
     let Ok(text) = std::fs::read_to_string(config_path()) else { return c };
     for line in text.lines() {
@@ -123,6 +193,11 @@ pub fn load_config() -> DisplayConfig {
                 c.mons.insert(name.to_string(), crate::monitors::MonCfg::parse(rest));
             }
             ["primary", name] => c.primary = Some(name.to_string()),
+            ["link", a, side, b] => {
+                if let Some(side) = Side::from_key(side) {
+                    add_link(&mut c, Link { a: a.to_string(), side, b: b.to_string() });
+                }
+            }
             ["taskbar", v] => c.taskbar_all = *v != "main",
             ["taskbar_autohide", v] => c.taskbar_autohide = *v == "on",
             ["taskbar_keep_desktop", v] => c.taskbar_keep_desktop = *v == "on",
@@ -198,6 +273,9 @@ pub fn save_config(d: &Desk) -> std::io::Result<String> {
     s.push_str(&format!("anim_slow {}\n", if d.display_cfg.anim_slow { "on" } else { "off" }));
     s.push_str(&format!("anim_off {}\n", if d.display_cfg.anim_off { "on" } else { "off" }));
     s.push_str(&format!("taskbar_keep_desktop {}\n", if d.display_cfg.taskbar_keep_desktop { "on" } else { "off" }));
+    for l in &d.display_cfg.links {
+        s.push_str(&format!("link {} {} {}\n", l.a, l.side.key(), l.b));
+    }
     let mut mons: Vec<_> = d.display_cfg.mons.iter().collect();
     mons.sort_by(|a, b| a.0.cmp(b.0));
     for (n, c) in mons {
@@ -532,6 +610,61 @@ pub fn cross_gap(d: &Desk, from: (f64, f64), to: (f64, f64)) -> Option<(f64, f64
     cross_gap_in(&rects, from, to, None)
 }
 
+/// The passages between the monitors connected now, both ways: (from, its edge, to).
+pub fn links_now(d: &Desk) -> Vec<(usize, Side, usize)> {
+    let at = |n: &str| d.outputs.iter().position(|o| o.name == n && !o.rect().is_empty());
+    let mut v = Vec::new();
+    for l in &d.display_cfg.links {
+        if let (Some(a), Some(b)) = (at(&l.a), at(&l.b)) {
+            if a != b {
+                v.push((a, l.side, b));
+                v.push((b, l.side.opposite(), a));
+            }
+        }
+    }
+    v
+}
+
+/// Through a passage: the pointer left `c` through `side` at `exit` and ends `over` past
+/// that edge; where it comes out on `t`. Along the edge it keeps its place where the two
+/// face each other (clamped onto `t`), else it lands at the same fraction of the edge.
+fn through_link(c: Rect, t: Rect, side: Side, exit: (f64, f64), over: f64) -> (f64, f64) {
+    const EPS: f64 = 1e-3;
+    let along = |c0: i32, c1: i32, t0: i32, t1: i32, v: f64| -> f64 {
+        if c0 < t1 && t0 < c1 {
+            v.clamp(t0 as f64, t1 as f64 - EPS)
+        } else {
+            let f = ((v - c0 as f64) / (c1 - c0).max(1) as f64).clamp(0.0, 1.0);
+            (t0 as f64 + f * (t1 - t0) as f64).clamp(t0 as f64, t1 as f64 - EPS)
+        }
+    };
+    let over = over.max(0.0);
+    match side {
+        Side::Right => ((t.x as f64 + over).min(t.x1() as f64 - EPS), along(c.y, c.y1(), t.y, t.y1(), exit.1)),
+        Side::Left => ((t.x1() as f64 - EPS - over).max(t.x as f64), along(c.y, c.y1(), t.y, t.y1(), exit.1)),
+        Side::Bottom => (along(c.x, c.x1(), t.x, t.x1(), exit.0), (t.y as f64 + over).min(t.y1() as f64 - EPS)),
+        Side::Top => (along(c.x, c.x1(), t.x, t.x1(), exit.0), (t.y1() as f64 - EPS - over).max(t.y as f64)),
+    }
+}
+
+/// Of the passages out of `cur` through `side`, the one for a pointer leaving at `exit`:
+/// one facing it there first, else the nearest along the edge.
+fn link_for(rects: &[Rect], links: &[(usize, Side, usize)], cur: usize, side: Side, exit: (f64, f64)) -> Option<usize> {
+    let v = if side.vertical() { exit.1 } else { exit.0 };
+    links
+        .iter()
+        .filter(|(a, s, b)| *a == cur && *s == side && *b < rects.len())
+        .map(|(_, _, b)| *b)
+        .min_by(|&p, &q| {
+            let dist = |i: usize| {
+                let r = rects[i];
+                let (lo, hi) = if side.vertical() { (r.y as f64, r.y1() as f64) } else { (r.x as f64, r.x1() as f64) };
+                if v < lo { lo - v } else if v >= hi { v - hi } else { 0.0 }
+            };
+            dist(p).total_cmp(&dist(q))
+        })
+}
+
 fn output_in(rects: &[Rect], x: f64, y: f64) -> Option<usize> {
     rects.iter().position(|r| r.contains(x, y))
 }
@@ -542,10 +675,10 @@ fn output_in(rects: &[Rect], x: f64, y: f64) -> Option<usize> {
 /// along it instead of jumping to whichever monitor is nearest.
 pub fn wall_motion(d: &Desk, from: (f64, f64), to: (f64, f64)) -> (f64, f64) {
     let rects: Vec<Rect> = d.outputs.iter().map(|o| o.rect()).collect();
-    wall_motion_in(&rects, from, to, 0)
+    wall_motion_in(&rects, &links_now(d), from, to, 0)
 }
 
-fn wall_motion_in(rects: &[Rect], from: (f64, f64), to: (f64, f64), depth: u32) -> (f64, f64) {
+fn wall_motion_in(rects: &[Rect], links: &[(usize, Side, usize)], from: (f64, f64), to: (f64, f64), depth: u32) -> (f64, f64) {
     let Some(cur) = output_in(rects, from.0, from.1) else { return to };
     let c = rects[cur];
     if c.contains(to.0, to.1) || depth > 2 {
@@ -573,7 +706,24 @@ fn wall_motion_in(rects: &[Rect], from: (f64, f64), to: (f64, f64), depth: u32) 
         let r = rects[o];
         return (to.0.clamp(r.x as f64, r.x1() as f64 - EPS), to.1.clamp(r.y as f64, r.y1() as f64 - EPS));
     }
-    // Nothing touches here; a monitor across a bezel gap still counts.
+    // Nothing touches here. A passage of the user's own out of this edge goes first.
+    let side = match (vertical_edge, dx > 0.0, dy > 0.0) {
+        (true, true, _) => Side::Right,
+        (true, false, _) => Side::Left,
+        (false, _, true) => Side::Bottom,
+        (false, _, false) => Side::Top,
+    };
+    let exit = probe;
+    if let Some(t) = link_for(rects, links, cur, side, exit) {
+        let over = match side {
+            Side::Right => to.0 - x1,
+            Side::Left => x0 - to.0,
+            Side::Bottom => to.1 - y1,
+            Side::Top => y0 - to.1,
+        };
+        return through_link(c, rects[t], side, exit, over);
+    }
+    // A monitor across a bezel gap still counts.
     // Judged where the pointer meets the edge, not where the step would end.
     let across = if vertical_edge { (to.0, probe.1) } else { (probe.0, to.1) };
     if let Some(p) = cross_gap_in(rects, from, across, Some(vertical_edge)) {
@@ -582,7 +732,73 @@ fn wall_motion_in(rects: &[Rect], from: (f64, f64), to: (f64, f64), depth: u32) 
     // A wall: stop at it and keep the motion along it.
     let slid = if vertical_edge { (to.0.clamp(x0, x1 - EPS), to.1) } else { (to.0, to.1.clamp(y0, y1 - EPS)) };
     let start = if vertical_edge { (slid.0, from.1) } else { (from.0, slid.1) };
-    wall_motion_in(rects, start, slid, depth + 1)
+    wall_motion_in(rects, links, start, slid, depth + 1)
+}
+
+// ------------------------------------------------------------------ for the map in «Параметры»
+
+/// A point just past edge `side` of `r`, at fraction `f` along it, `out` px out.
+fn past(r: Rect, side: Side, f: f64, out: f64) -> (f64, f64) {
+    let (x0, y0, x1, y1) = (r.x as f64, r.y as f64, r.x1() as f64, r.y1() as f64);
+    match side {
+        Side::Left => (x0 - out, y0 + f * (y1 - y0)),
+        Side::Right => (x1 - 1e-3 + out, y0 + f * (y1 - y0)),
+        Side::Top => (x0 + f * (x1 - x0), y0 - out),
+        Side::Bottom => (x0 + f * (x1 - x0), y1 - 1e-3 + out),
+    }
+}
+
+/// Runs of `ok` over N samples along an edge, as fractions.
+fn runs(n: usize, ok: impl Fn(f64) -> bool) -> Vec<(f64, f64)> {
+    let mut v = Vec::new();
+    let mut start: Option<f64> = None;
+    for k in 0..=n {
+        let f = (k as f64 + 0.5) / n as f64;
+        let on = k < n && ok(f);
+        match (on, start) {
+            (true, None) => start = Some(k as f64 / n as f64),
+            (false, Some(a)) => {
+                v.push((a, (k as f64 / n as f64).min(1.0)));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    v
+}
+
+/// Whether the pointer leaves output `i` by itself across `side` at fraction `f` (to a
+/// neighbour it touches, or across a gap), passages aside.
+fn leaves_alone(rects: &[Rect], i: usize, side: Side, f: f64) -> bool {
+    let r = rects[i];
+    let p = wall_motion_in(rects, &[], past(r, side, f, -2.0), past(r, side, f, 80.0), 0);
+    output_in(rects, p.0, p.1).is_some_and(|o| o != i)
+}
+
+fn samples(r: Rect, side: Side) -> usize {
+    let len = if side.vertical() { r.h } else { r.w } as f64;
+    (len / 8.0).clamp(24.0, 160.0) as usize
+}
+
+/// Where the pointer crosses on its own (touching edges, bezel gaps), with no passages:
+/// (output, edge, from, to) as fractions along the edge.
+pub fn auto_passages(rects: &[Rect]) -> Vec<(usize, Side, f64, f64)> {
+    let mut v = Vec::new();
+    for (i, &r) in rects.iter().enumerate() {
+        for side in Side::ALL {
+            for (a, b) in runs(samples(r, side), |f| leaves_alone(rects, i, side, f)) {
+                v.push((i, side, a, b));
+            }
+        }
+    }
+    v
+}
+
+/// The parts of edge `side` of output `i` where a passage can work (fractions): where the
+/// pointer does not leave by itself already.
+pub fn free_parts(rects: &[Rect], i: usize, side: Side) -> Vec<(f64, f64)> {
+    let Some(&r) = rects.get(i) else { return vec![] };
+    runs(samples(r, side), |f| !leaves_alone(rects, i, side, f))
 }
 
 /// `sideways`: only across a left/right edge (true) or a top/bottom one (false); None: either.
@@ -613,7 +829,9 @@ fn cross_gap_in(rects: &[Rect], from: (f64, f64), to: (f64, f64), sideways: Opti
             None
         };
         // Only a real bezel gap counts: no other monitor may stand in the band between the
-        // two (at any height), else the pointer would fly under or over it to a far one.
+        // two where they face each other (at any point of that span), else the pointer would
+        // fly under or over it to a far one. A monitor off to the side of both, only level
+        // with the gap, is not between them.
         let horizontal = dx != 0.0 && (r.x >= c.x1() || r.x1() <= c.x);
         let (lo, hi) = if horizontal {
             if r.x >= c.x1() { (c.x1(), r.x) } else { (r.x1(), c.x) }
@@ -622,8 +840,11 @@ fn cross_gap_in(rects: &[Rect], from: (f64, f64), to: (f64, f64), sideways: Opti
         } else {
             (r.y1(), c.y)
         };
+        let (flo, fhi) = if horizontal { (c.y.max(r.y), c.y1().min(r.y1())) } else { (c.x.max(r.x), c.x1().min(r.x1())) };
         let blocked = rects.iter().enumerate().any(|(j, o)| {
-            j != cur && j != i && if horizontal { o.x < hi && o.x1() > lo } else { o.y < hi && o.y1() > lo }
+            j != cur
+                && j != i
+                && if horizontal { o.x < hi && o.x1() > lo && o.y < fhi && o.y1() > flo } else { o.y < hi && o.y1() > lo && o.x < fhi && o.x1() > flo }
         });
         if let Some((dist, p)) = cand.filter(|_| !blocked) {
             if best.map_or(true, |b| dist < b.0) {
@@ -657,21 +878,21 @@ mod tests {
     #[test]
     fn wall_stops_pointer_above_lower_neighbour() {
         // Fast flick right at y = 550, just above the neighbour's top: no jump onto it.
-        let p = wall_motion_in(&WALLS, (3400.0, 550.0), (3500.0, 560.0), 0);
+        let p = wall_motion_in(&WALLS, &[], (3400.0, 550.0), (3500.0, 560.0), 0);
         assert!(p.0 < 3440.0 && p.0 >= 3439.0, "{p:?}");
         assert_eq!(p.1, 560.0); // slides along the wall
     }
 
     #[test]
     fn pointer_crosses_where_monitors_touch() {
-        let p = wall_motion_in(&WALLS, (3400.0, 700.0), (3500.0, 710.0), 0);
+        let p = wall_motion_in(&WALLS, &[], (3400.0, 700.0), (3500.0, 710.0), 0);
         assert_eq!(p, (3500.0, 710.0));
     }
 
     #[test]
     fn diagonal_through_the_corner_is_blocked() {
         // Starts above the neighbour, ends inside it, but leaves through the wall part.
-        let p = wall_motion_in(&WALLS, (3430.0, 585.0), (3460.0, 615.0), 0);
+        let p = wall_motion_in(&WALLS, &[], (3430.0, 585.0), (3460.0, 615.0), 0);
         assert!(p.0 < 3440.0, "{p:?}");
     }
 
@@ -680,11 +901,11 @@ mod tests {
         // Your layout: portrait left (tall), primary, right one lower than the primary's bottom.
         let r = [Rect::new(-983, -62, 983, 1747), Rect::new(0, 0, 3440, 1440), Rect::new(3440, 646, 1944, 820)];
         // Along the right monitor's bottom (below the primary) to the left: a wall, not the portrait.
-        let p = wall_motion_in(&r, (3460.0, 1460.0), (3420.0, 1460.0), 0);
+        let p = wall_motion_in(&r, &[], (3460.0, 1460.0), (3420.0, 1460.0), 0);
         assert!(p.0 >= 3440.0, "{p:?}");
         // A real bezel gap (nothing between) is still crossed.
         let g = [Rect::new(0, 0, 1000, 1000), Rect::new(1100, 0, 1000, 1000)];
-        let q = wall_motion_in(&g, (990.0, 500.0), (1010.0, 500.0), 0);
+        let q = wall_motion_in(&g, &[], (990.0, 500.0), (1010.0, 500.0), 0);
         assert!(q.0 >= 1100.0, "{q:?}");
     }
 
@@ -694,9 +915,63 @@ mod tests {
         // stays on the primary's bottom row.
         let r = [Rect::new(-983, -62, 983, 1747), Rect::new(0, 0, 3440, 1440), Rect::new(3440, 646, 1944, 820)];
         for (from, to) in [((3000.0, 1430.0), (3010.0, 1460.0)), ((500.0, 1430.0), (490.0, 1460.0)), ((3436.0, 1435.0), (3439.0, 1460.0))] {
-            let p = wall_motion_in(&r, from, to, 0);
+            let p = wall_motion_in(&r, &[], from, to, 0);
             assert!(r[1].contains(p.0, p.1), "{from:?} -> {to:?} gave {p:?}");
         }
+    }
+
+    // The layout of 2026-12-09: two monitors stacked on the left with a 54 px bezel gap
+    // between them, the ultrawide main one to their right, taller than the gap.
+    const STACK: [Rect; 3] = [Rect::new(1902, 0, 3440, 1440), Rect::new(172, 47, 1730, 973), Rect::new(0, 1074, 1902, 802)];
+
+    #[test]
+    fn gap_between_stacked_monitors_is_crossed() {
+        // Down out of the upper left one: across the gap onto the lower one, the main
+        // monitor beside them is not «between».
+        let p = wall_motion_in(&STACK, &[], (1000.0, 1015.0), (1002.0, 1030.0), 0);
+        assert!(STACK[2].contains(p.0, p.1), "{p:?}");
+        // And back up.
+        let q = wall_motion_in(&STACK, &[], (1000.0, 1080.0), (1000.0, 1065.0), 0);
+        assert!(STACK[1].contains(q.0, q.1), "{q:?}");
+    }
+
+    #[test]
+    fn a_passage_goes_where_a_wall_stood() {
+        // Side by side with nothing facing: right edge of 0 is a wall without a passage.
+        let r = [Rect::new(0, 0, 1000, 1000), Rect::new(1000, 1200, 800, 600)];
+        let p = wall_motion_in(&r, &[], (990.0, 500.0), (1010.0, 500.0), 0);
+        assert!(r[0].contains(p.0, p.1), "{p:?}");
+        // With one: out at the same fraction of the edge (they do not face each other).
+        let links = [(0, Side::Right, 1), (1, Side::Left, 0)];
+        let p = wall_motion_in(&r, &links, (990.0, 500.0), (1010.0, 500.0), 0);
+        assert!(r[1].contains(p.0, p.1), "{p:?}");
+        assert!((p.1 - 1500.0).abs() < 1.0, "{p:?}");
+        assert!((p.0 - 1010.0).abs() < 1e-6, "{p:?}");
+        // And back through the other end.
+        let q = wall_motion_in(&r, &links, (1005.0, 1500.0), (995.0, 1500.0), 0);
+        assert!(r[0].contains(q.0, q.1), "{q:?}");
+    }
+
+    #[test]
+    fn a_passage_keeps_the_place_where_monitors_face() {
+        // Stacked with a gap and a third monitor standing in it: no crossing on its own…
+        let r = [Rect::new(0, 0, 1000, 500), Rect::new(0, 700, 1000, 500), Rect::new(-400, 450, 600, 300)];
+        let p = wall_motion_in(&r, &[], (700.0, 490.0), (700.0, 510.0), 0);
+        assert!(r[0].contains(p.0, p.1), "{p:?}");
+        // …with a passage, straight down at the same x.
+        let links = [(0, Side::Bottom, 1), (1, Side::Top, 0)];
+        let p = wall_motion_in(&r, &links, (700.0, 490.0), (700.0, 510.0), 0);
+        assert!(r[1].contains(p.0, p.1) && (p.0 - 700.0).abs() < 1e-6, "{p:?}");
+    }
+
+    #[test]
+    fn links_are_one_per_pair_of_edges() {
+        let mut c = DisplayConfig::default();
+        assert!(add_link(&mut c, Link { a: "A".into(), side: Side::Bottom, b: "B".into() }));
+        assert!(!add_link(&mut c, Link { a: "B".into(), side: Side::Top, b: "A".into() }));
+        assert!(!add_link(&mut c, Link { a: "A".into(), side: Side::Left, b: "A".into() }));
+        assert!(add_link(&mut c, Link { a: "A".into(), side: Side::Left, b: "B".into() }));
+        assert_eq!(c.links.len(), 2);
     }
 
     #[test]

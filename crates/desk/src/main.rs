@@ -46,6 +46,7 @@ mod server;
 mod settings;
 mod mousepic;
 mod screencopy;
+mod cables;
 mod capture;
 mod sharepick;
 mod shell;

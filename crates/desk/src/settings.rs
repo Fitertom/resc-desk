@@ -118,7 +118,7 @@ const DEV_ROW: i32 = 38;
 const BT_FORGET_W: i32 = 84;
 
 /// The monitor layout's height on the «Мониторы» page.
-const PLANE_H: i32 = 230;
+const PLANE_H: i32 = 300;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Sw {
@@ -275,6 +275,8 @@ struct Out {
     mhz: i32,
     plane: [f64; 4],
     scale: f64,
+    /// Where it is on the desk (logical px; `state`'s «logical»).
+    lr: Rect,
 }
 
 /// A connected monitor: what it does and can do (`state`: «mon», «mode»).
@@ -297,6 +299,8 @@ struct Mon {
 
 #[derive(Default)]
 struct Model {
+    /// The passages between monitors (layout.rs Link): from, its edge, to.
+    links: Vec<(String, crate::layout::Side, String)>,
     frosted: bool,
     blur: f32,
     max_blur: f32,
@@ -407,6 +411,11 @@ fn fetch() -> Model {
             }
             "wallpaper" => m.wallpaper = (v != "default" && !v.is_empty()).then(|| v.to_string()),
             "glue" => m.glue = f(0) != 0.0,
+            "link" if n.len() >= 3 => {
+                if let Some(side) = crate::layout::Side::from_key(n[1]) {
+                    m.links.push((n[0].to_string(), side, n[2].to_string()));
+                }
+            }
             "renderer" => m.renderer = v.to_string(),
             "session" => m.session = v.to_string(),
             "project" => m.project = crate::monitors::PROJECTS.iter().position(|p| p.key() == v).unwrap_or(2),
@@ -452,7 +461,13 @@ fn fetch() -> Model {
                 mhz: f(3) as i32,
                 plane: [f(4), f(5), f(6), f(7)],
                 scale: f(8),
+                lr: Rect::default(),
             }),
+            "logical" if n.len() >= 5 => {
+                if let Some(o) = m.outputs.iter_mut().find(|o| o.name == n[0]) {
+                    o.lr = Rect::new(f(1) as i32, f(2) as i32, f(3) as i32, f(4) as i32);
+                }
+            }
             _ => {}
         }
     }
@@ -583,6 +598,8 @@ struct App {
     /// the layout.
     mon: String,
     pdrag: Option<PDrag>,
+    /// A passage being drawn from a monitor's edge (`i`, `side`) on the layout.
+    ldrag: Option<LDrag>,
     /// A page coming in: 0 → 1 (the cards fade in rising a little).
     page_t: Spring,
     /// The slider being dragged and its value (sent on release).
@@ -612,6 +629,153 @@ struct PDrag {
     grab: (f64, f64),
     px: PXf,
     moved: bool,
+}
+
+/// A passage («шлейф») drawn from the knob on monitor `i`'s `side` toward the pointer.
+#[derive(Clone, Copy)]
+struct LDrag {
+    i: usize,
+    side: crate::layout::Side,
+    px: PXf,
+}
+
+/// The knob on a monitor's edge on the layout (its middle), where a passage is drawn from.
+fn knob(r: Rect, side: crate::layout::Side) -> (f64, f64) {
+    use crate::layout::Side;
+    let (cx, cy) = (r.x as f64 + r.w as f64 / 2.0, r.y as f64 + r.h as f64 / 2.0);
+    match side {
+        Side::Left => (r.x as f64, cy),
+        Side::Right => (r.x1() as f64, cy),
+        Side::Top => (cx, r.y as f64),
+        Side::Bottom => (cx, r.y1() as f64),
+    }
+}
+
+const KNOB_HIT: f64 = 12.0;
+const UNLINK_R: f64 = 11.0;
+
+/// A cable on the map (cables.rs), drawn: a dark band, eight wires (the first one red), and
+/// a plug at each end. `ghost`: dimmer (being drawn, or one way only).
+fn draw_cable(cv: &mut Canvas, clip: Rect, xf: Xf, pts: &[(f64, f64)], first: crate::layout::Side, ends: (bool, bool), ghost: bool, hot: bool) {
+    if pts.len() < 2 {
+        return;
+    }
+    let s = xf.scale as f32;
+    let pp = |p: (f64, f64)| (xf.fx(p.0) as f32, xf.fy(p.1) as f32);
+    let ph: Vec<(f32, f32)> = pts.iter().map(|p| pp(*p)).collect();
+    const WIRES: usize = 8;
+    let sp = 2.2 * s;
+    let wide = WIRES as f32 * sp;
+    let dim = |c: u32| if ghost { argb(255, ((c >> 16) & 0xff) * 6 / 10, ((c >> 8) & 0xff) * 6 / 10, (c & 0xff) * 6 / 10) } else { c };
+    let poly = |cv: &mut Canvas, v: &[(f32, f32)], w: f32, c: u32| {
+        for seg in v.windows(2) {
+            cv.line(clip, seg[0], seg[1], w, c);
+        }
+    };
+    let shadow: Vec<(f32, f32)> = ph.iter().map(|p| (p.0, p.1 + 3.0 * s)).collect();
+    poly(cv, &shadow, wide + 5.0 * s, argb(255, 9, 7, 16));
+    poly(cv, &ph, wide + 3.0 * s, dim(if hot { argb(255, 58, 47, 98) } else { argb(255, 38, 32, 54) }));
+    let nrm: Vec<(f32, f32)> = (0..ph.len())
+        .map(|i| {
+            let (a, b) = (ph[i.saturating_sub(2)], ph[(i + 2).min(ph.len() - 1)]);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let l = (dx * dx + dy * dy).sqrt().max(1e-4);
+            (-dy / l, dx / l)
+        })
+        .collect();
+    for w in 0..WIRES {
+        let o = (w as f32 - (WIRES - 1) as f32 / 2.0) * sp;
+        let line: Vec<(f32, f32)> = ph.iter().zip(&nrm).map(|(p, n)| (p.0 + n.0 * o, p.1 + n.1 * o)).collect();
+        let c = if w == 0 { argb(255, 255, 93, 115) } else if w % 2 == 1 { argb(255, 217, 212, 239) } else { argb(255, 167, 161, 198) };
+        poly(cv, &line, sp * 0.8, dim(c));
+    }
+    let ring = if hot { argb(255, 255, 93, 115) } else { crate::look::accent_light(0.2) };
+    for (p, side, on) in [(pts[0], first, ends.0), (pts[pts.len() - 1], first.opposite(), ends.1)] {
+        if on {
+            plug(cv, clip, xf, p, side, wide / s + 8.0, 9.0, argb(255, 27, 22, 40), ring, false);
+        }
+    }
+}
+
+/// A plug (or port) on an edge: `len` along it, `depth` across (logical px).
+fn plug(cv: &mut Canvas, clip: Rect, xf: Xf, p: (f64, f64), side: crate::layout::Side, len: f32, depth: f32, fill: u32, ring: u32, dots: bool) {
+    let (w, h) = if side.vertical() { (depth, len) } else { (len, depth) };
+    let r = Rect::new((p.0 - w as f64 / 2.0).round() as i32, (p.1 - h as f64 / 2.0).round() as i32, w.round() as i32, h.round() as i32);
+    cv.rrect(clip, xf.r(r), xf.len(3), fill);
+    cv.rrect_stroke(clip, xf.r(r), xf.len(3), 1.4, ring & 0xff_ffff, 255, 255);
+    if dots {
+        let s = xf.scale as f32;
+        for k in -2..=2 {
+            let o = k as f64 * 4.4;
+            let c = if side.vertical() { (p.0, p.1 + o) } else { (p.0 + o, p.1) };
+            let c = (xf.fx(c.0) as f32, xf.fy(c.1) as f32);
+            cv.ring(clip, c, 0.6 * s, 1.0 * s, 0xb3ff_ffff);
+        }
+    }
+}
+
+/// One passage on the map (cables.rs's plan), drawn.
+fn draw_one(app: &App, cv: &mut Canvas, vclip: Rect, xf: Xf, c: &crate::cables::Cable, ghost: bool, h: bool) {
+    use crate::cables::Cable;
+    let s = xf.scale as f32;
+    let pp = |p: (f64, f64)| (xf.fx(p.0) as f32, xf.fy(p.1) as f32);
+    match c {
+        Cable::Wide { .. } => draw_wide(cv, vclip, xf, c, ghost, h),
+        Cable::Path { pts, side } => draw_cable(cv, vclip, xf, pts, *side, (true, true), ghost, h),
+        Cable::Stub { shut, tail } => {
+            for (p, side) in shut {
+                let (w, hh) = if side.vertical() { (7, 26) } else { (26, 7) };
+                let r = Rect::new((p.0 - w as f64 / 2.0).round() as i32, (p.1 - hh as f64 / 2.0).round() as i32, w, hh);
+                cv.rrect(vclip, xf.r(r), xf.len(2), argb(255, 27, 22, 40));
+                cv.rrect_stroke(vclip, xf.r(r), xf.len(2), 1.3, 0xffb0bc, 255, 255);
+            }
+            if let Some((pts, side, c, to)) = tail {
+                draw_cable(cv, vclip, xf, pts, *side, (true, false), true, h);
+                let cc = pp(*c);
+                let rr = 13.0 * s;
+                let bb = Rect::new((cc.0 - rr).round() as i32, (cc.1 - rr).round() as i32, (2.0 * rr).round() as i32, (2.0 * rr).round() as i32);
+                cv.rrect(vclip, bb, rr.round() as i32, argb(255, 27, 22, 40));
+                cv.ring(vclip, cc, rr, 1.5 * s, argb(255, 255, 176, 188));
+                let n = app.m.outputs.get(*to).and_then(|o| app.m.mons.iter().position(|m| m.name == o.name)).map_or(to + 1, |k| k + 1);
+                // «→N»: the arrow drawn, the font has none.
+                let t = n.to_string();
+                let tw = font::text_width_w(&t, 12.0, font::W::Bold);
+                let x0 = c.0 - (9.0 + tw as f64) / 2.0;
+                let (a0, a1, ay) = (pp((x0, c.1)), pp((x0 + 7.0, c.1)), xf.fy(c.1) as f32);
+                cv.line(vclip, a0, a1, 1.6 * s, 0xffff_ffff);
+                cv.line(vclip, (a1.0 - 3.0 * s, ay - 3.0 * s), a1, 1.6 * s, 0xffff_ffff);
+                cv.line(vclip, (a1.0 - 3.0 * s, ay + 3.0 * s), a1, 1.6 * s, 0xffff_ffff);
+                font::draw_text_w(cv, vclip, xf, (x0 + 9.0).round() as i32, c.1.round() as i32 + 4, &t, 12.0, 0xffff_ffff, 40, font::W::Bold);
+            }
+        }
+    }
+}
+
+/// The wide ribbon across a gap: wires across it, plugs along both edges.
+fn draw_wide(cv: &mut Canvas, clip: Rect, xf: Xf, c: &crate::cables::Cable, ghost: bool, hot: bool) {
+    let crate::cables::Cable::Wide { v, lo, hi, a0, a1 } = *c else { return };
+    let rect = |l0: f64, l1: f64, b0: f64, b1: f64| {
+        let (x0, y0, x1, y1) = if v { (b0, l0, b1, l1) } else { (l0, b0, l1, b1) };
+        Rect::from_edges(x0.round() as i32, y0.round() as i32, x1.round() as i32, y1.round() as i32)
+    };
+    let a = |c: u32| if ghost { (c & 0x00ff_ffff) | 0xa000_0000 } else { c };
+    cv.fill(clip, xf.r(rect(lo - 2.0, hi + 2.0, a0, a1)), a(if hot { argb(255, 58, 47, 98) } else { argb(255, 29, 24, 48) }));
+    let s = xf.scale as f32;
+    let mut t = lo + 1.5;
+    let mut i = 0;
+    while t <= hi - 1.0 {
+        let c = if i == 0 { argb(255, 255, 93, 115) } else if i % 2 == 1 { argb(255, 220, 215, 242) } else { argb(255, 169, 163, 201) };
+        let (p0, p1) = if v { ((a0, t), (a1, t)) } else { ((t, a0), (t, a1)) };
+        cv.line(clip, (xf.fx(p0.0) as f32, xf.fy(p0.1) as f32), (xf.fx(p1.0) as f32, xf.fy(p1.1) as f32), 1.8 * s, a(c));
+        t += 3.4;
+        i += 1;
+    }
+    let ring = if hot { argb(255, 255, 93, 115) } else { crate::look::accent_light(0.2) };
+    for e in [a0, a1] {
+        let r = xf.r(rect(lo - 5.0, hi + 5.0, e - 2.5, e + 2.5));
+        cv.rrect(clip, r, xf.len(2), argb(255, 27, 22, 40));
+        cv.rrect_stroke(clip, r, xf.len(2), 1.3, ring & 0xff_ffff, 255, 255);
+    }
 }
 
 /// The layout's millimetres → the card's pixels: `x = bx + mm * k`.
@@ -1185,11 +1349,75 @@ impl App {
         self.refresh();
     }
 
-    /// The layout's scale: every monitor fits the card.
+    /// The monitors on the map as cables.rs sees them.
+    fn map_screens(&self, px: &PXf) -> Vec<crate::cables::Q> {
+        self.m.outputs.iter().map(|o| {
+            let r = px.r(o.plane).inflate(-2);
+            crate::cables::Q { x: r.x as f64, y: r.y as f64, w: r.w as f64, h: r.h as f64 }
+        }).collect()
+    }
+
+    /// The passages laid out on the map (by index in `m.links`), and the lanes they take.
+    fn cables(&self, px: &PXf) -> (Vec<Option<crate::cables::Cable>>, usize) {
+        let qs = self.map_screens(px);
+        let at = |n: &str| self.m.outputs.iter().position(|o| o.name == n);
+        let links: Vec<(usize, crate::layout::Side, usize)> = self.m.links.iter().map(|(a, s, b)| (at(a).unwrap_or(usize::MAX), *s, at(b).unwrap_or(usize::MAX))).collect();
+        let lrs: Vec<Rect> = self.m.outputs.iter().map(|o| o.lr).collect();
+        crate::cables::plan(&qs, &links, &|i, s| crate::layout::free_parts(&lrs, i, s))
+    }
+
+    /// The passage under (x, y) on the map, or whose remove button is there.
+    fn cable_at(&self, px: &PXf, x: f64, y: f64) -> Option<usize> {
+        let (cs, _) = self.cables(px);
+        cs.iter().enumerate().find_map(|(i, c)| {
+            let c = c.as_ref()?;
+            let b = crate::cables::x_spot(c);
+            ((b.0 - x).hypot(b.1 - y) <= UNLINK_R + 2.0 || crate::cables::under(c, x, y)).then_some(i)
+        })
+    }
+
+    /// The knob under (x, y) on the layout: the monitor and its edge. Only on the monitor
+    /// the pointer is over (or right at its edge).
+    fn knob_at(&self, px: &PXf, x: f64, y: f64) -> Option<(usize, crate::layout::Side)> {
+        let i = self.knob_owner(px, x, y)?;
+        let r = px.r(self.m.outputs[i].plane).inflate(-2);
+        let dist = |s: crate::layout::Side| {
+            let k = knob(r, s);
+            (k.0 - x).hypot(k.1 - y)
+        };
+        crate::layout::Side::ALL.into_iter().filter(|s| dist(*s) <= KNOB_HIT).min_by(|a, b| dist(*a).total_cmp(&dist(*b))).map(|s| (i, s))
+    }
+
+    /// The monitor whose knobs show for the pointer at (x, y): the one it is on, else the
+    /// one it is just outside of.
+    fn knob_owner(&self, px: &PXf, x: f64, y: f64) -> Option<usize> {
+        let os = &self.m.outputs;
+        os.iter().rposition(|o| px.r(o.plane).contains(x, y)).or_else(|| os.iter().rposition(|o| px.r(o.plane).inflate(-2).inflate(KNOB_HIT as i32).contains(x, y)))
+    }
+
+    /// The layout's scale: every monitor fits the card, with room round them for the cables
+    /// laid round the screens (counted at a first fit).
     fn plane_xf(&self, at: Rect) -> PXf {
         if let Some(d) = self.pdrag {
             return d.px;
         }
+        if let Some(d) = self.ldrag {
+            return d.px;
+        }
+        let first = self.plane_fit(at, 0.0);
+        if self.m.links.is_empty() {
+            return first;
+        }
+        let (cs, lanes) = self.cables(&first);
+        let stubs = cs.iter().any(|c| matches!(c, Some(crate::cables::Cable::Stub { .. })));
+        let room = (if lanes > 0 { 14.0 + lanes as f64 * crate::cables::GAP } else { 0.0 }).max(if stubs { 62.0 } else { 0.0 });
+        if room == 0.0 {
+            return first;
+        }
+        self.plane_fit(at, room)
+    }
+
+    fn plane_fit(&self, at: Rect, room: f64) -> PXf {
         let mut b = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for o in &self.m.outputs {
             b = (b.0.min(o.plane[0]), b.1.min(o.plane[1]), b.2.max(o.plane[0] + o.plane[2]), b.3.max(o.plane[1] + o.plane[3]));
@@ -1197,9 +1425,9 @@ impl App {
         if b.0 == f64::MAX {
             return PXf { k: 1.0, bx: at.x as f64, by: at.y as f64 };
         }
-        // Room around them for dragging one aside.
+        // Room around them for dragging one aside, and for cables laid round them.
         let (bw, bh) = ((b.2 - b.0).max(1.0), (b.3 - b.1).max(1.0));
-        let k = ((at.w as f64 - 40.0) / (bw * 1.25)).min((at.h as f64 - 30.0) / (bh * 1.3)).max(0.01);
+        let k = ((at.w as f64 - 32.0 - 2.0 * room) / (bw * 1.08)).min((at.h as f64 - 24.0 - 2.0 * room) / (bh * 1.08)).max(0.01);
         PXf { k, bx: at.x as f64 + (at.w as f64 - bw * k) / 2.0 - b.0 * k, by: at.y as f64 + (at.h as f64 - bh * k) / 2.0 - b.1 * k }
     }
 
@@ -1528,7 +1756,7 @@ impl App {
                 v.push((
                     "Расположение".into(),
                     String::new(),
-                    "Перетащите мониторы так, как они стоят на столе; края прилипают друг к другу. Точно, по линейке — в «Калибровке» ниже".into(),
+                    "Перетащите мониторы так, как они стоят на столе; края прилипают друг к другу. Шлейф — проход для курсора: потяните от разъёма на краю монитора к другому монитору, и курсор будет переходить туда через этот край, как бы они ни стояли; крестик у шлейфа (при наведении) убирает его. Голубой стык — там курсор проходит сам. Точно, по линейке — в «Калибровке» ниже".into(),
                     Ctl::Plane,
                 ));
                 v.push((
@@ -2160,6 +2388,24 @@ impl App {
             }
             Ctl::Plane => {
                 let px = self.plane_xf(row.at);
+                // A passage's remove button (shown while the pointer is on it) takes it away.
+                let (cs, _) = self.cables(&px);
+                let gone = cs.iter().enumerate().find_map(|(i, c)| {
+                    let b = crate::cables::x_spot(c.as_ref()?);
+                    ((b.0 - x).hypot(b.1 - y) <= UNLINK_R + 2.0).then_some(i)
+                });
+                if let Some(i) = gone {
+                    let (a, side, b) = self.m.links[i].clone();
+                    send(&format!("unlink {a} {} {b}", side.key()));
+                    self.refresh();
+                    return;
+                }
+                // A knob on an edge: a passage is drawn from there.
+                if let Some((i, side)) = self.knob_at(&px, x, y) {
+                    self.mon = self.m.outputs[i].name.clone();
+                    self.ldrag = Some(LDrag { i, side, px });
+                    return;
+                }
                 let hit = self.m.outputs.iter().rposition(|o| px.r(o.plane).contains(x, y));
                 if let Some(i) = hit {
                     let o = &self.m.outputs[i];
@@ -2236,6 +2482,16 @@ impl App {
     }
 
     fn release(&mut self) {
+        if let Some(l) = self.ldrag.take() {
+            // Let go over another monitor: the passage is made.
+            let to = self.ptr.and_then(|(x, y)| self.m.outputs.iter().rposition(|o| l.px.r(o.plane).contains(x, y)));
+            if let (Some(t), Some(a)) = (to.filter(|t| *t != l.i), self.m.outputs.get(l.i)) {
+                let b = &self.m.outputs[t];
+                send(&format!("link {} {} {}", a.name, l.side.key(), b.name));
+                self.refresh();
+            }
+            return;
+        }
         if let Some(d) = self.pdrag.take() {
             if d.moved {
                 if let Some(o) = self.m.outputs.get(d.i) {
@@ -2364,6 +2620,7 @@ pub fn run(args: &[String]) -> i32 {
         mpic: Default::default(),
         mon: String::new(),
         pdrag: None,
+        ldrag: None,
         upd: Upd::Idle,
         upd_rx: None,
         page_t: Spring::new(1.0, 0.32, 1.0),
@@ -2474,15 +2731,16 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         // Monitors change elsewhere too (Win+P, plugged in): read them again now and then.
-        if app.page == Page::Displays && app.pdrag.is_none() && app.drag.is_none() && sys::now_ns() - last_state > 1_000_000_000 {
+        if app.page == Page::Displays && app.pdrag.is_none() && app.ldrag.is_none() && app.drag.is_none() && sys::now_ns() - last_state > 1_000_000_000 {
             last_state = sys::now_ns();
             let (outs, mons, project) = (app.m.outputs.len(), app.m.mons.len(), app.m.project);
             let before: Vec<_> = app.m.mons.iter().map(|m| (m.name.clone(), m.on, m.w, m.h, m.mhz, m.rot, m.primary, m.mirror.clone())).collect();
             let planes: Vec<[f64; 4]> = app.m.outputs.iter().map(|o| o.plane).collect();
+            let links = app.m.links.clone();
             app.refresh();
             let after: Vec<_> = app.m.mons.iter().map(|m| (m.name.clone(), m.on, m.w, m.h, m.mhz, m.rot, m.primary, m.mirror.clone())).collect();
             let planes2: Vec<[f64; 4]> = app.m.outputs.iter().map(|o| o.plane).collect();
-            if outs != app.m.outputs.len() || mons != app.m.mons.len() || project != app.m.project || before != after || planes != planes2 {
+            if outs != app.m.outputs.len() || mons != app.m.mons.len() || project != app.m.project || before != after || planes != planes2 || links != app.m.links {
                 dirty = true;
             }
         }
@@ -2907,17 +3165,27 @@ fn draw_page(app: &App, cv: &mut Canvas, l: &Layout) {
                 }
             }
             Ctl::Plane => {
+                use crate::cables;
+                use crate::layout::Side;
                 let px = app.plane_xf(row.at);
-                cv.rrect(vclip, xf.r(row.at), xf.len(12), argb(40, 0, 0, 0));
+                cv.rrect(vclip, xf.r(row.at), xf.len(12), argb(70, 4, 3, 10));
                 let sel = app.sel_mon().map(|m| m.name.clone());
+                let pp = |p: (f64, f64)| (xf.fx(p.0) as f32, xf.fy(p.1) as f32);
+                let s = xf.scale as f32;
+                let target = app.ldrag.and_then(|l| app.ptr.and_then(|(x, y)| app.m.outputs.iter().rposition(|o| px.r(o.plane).contains(x, y)).filter(|t| *t != l.i)));
+                // The screens: a dark bezel, the picture as a wallpaper would light it.
                 for (i, o) in app.m.outputs.iter().enumerate() {
                     let r = px.r(o.plane).inflate(-2);
                     let chosen = sel.as_deref() == Some(o.name.as_str());
                     let dragged = app.pdrag.map_or(false, |d| d.i == i);
-                    let fill = if chosen { crate::look::accent_a(if dragged { 110 } else { 80 }) } else { argb(36, 255, 255, 255) };
-                    cv.rrect(vclip, xf.r(r), xf.len(8), fill);
-                    let (sc, a) = if chosen { (crate::look::accent_light(0.35) & 0xff_ffff, 255) } else { (0xffffff, 70) };
-                    cv.rrect_stroke(vclip, xf.r(r), xf.len(8), if chosen { 2.0 } else { 1.0 }, sc, a, a);
+                    cv.rrect(vclip, xf.r(r), xf.len(7), argb(255, 7, 6, 12));
+                    let scr = xf.r(r.inflate(-3));
+                    cv.vgradient(vclip, scr, argb(255, 88, 48, 190), argb(255, 30, 42, 140));
+                    if chosen || dragged {
+                        cv.fill(vclip, scr, argb(if dragged { 60 } else { 34 }, 255, 255, 255));
+                    }
+                    let (sc, a) = if target == Some(i) { (0x9ed8ff, 255) } else if chosen { (crate::look::accent_light(0.35) & 0xff_ffff, 255) } else { (0xffffff, 40) };
+                    cv.rrect_stroke(vclip, xf.r(r), xf.len(7), if chosen || target == Some(i) { 2.0 } else { 1.0 }, sc, a, a);
                     let n = app.m.mons.iter().position(|m| m.name == o.name).map_or(i + 1, |k| k + 1).to_string();
                     let size = (r.h as f32 * 0.32).clamp(14.0, 34.0);
                     let nw = font::text_width_w(&n, size, font::W::Bold);
@@ -2925,10 +3193,72 @@ fn draw_page(app: &App, cv: &mut Canvas, l: &Layout) {
                     if r.h > 60 && r.w > 70 {
                         let label = crate::shell::ellipsize(&format!("{}  {}×{}", o.name, o.pw, o.ph), 11.5, font::W::Text, r.w - 12);
                         let lw = font::text_width(&label, 11.5);
-                        font::draw_text(cv, vclip, xf, r.x + (r.w - lw) / 2, r.y1() - 10, &label, 11.5, text_color(0.7), r.w - 12);
+                        font::draw_text(cv, vclip, xf, r.x + (r.w - lw) / 2, r.y1() - 10, &label, 11.5, text_color(0.75), r.w - 12);
                     }
-                    if app.m.mons.iter().any(|m| m.name == o.name && m.primary) && app.m.mons.len() > 1 {
-                        font::draw_text_w(cv, vclip, xf, r.x + 8, r.y + 17, "основной", 11.0, text_color(0.85), r.w - 16, font::W::Semi);
+                    if app.m.mons.iter().any(|m| m.name == o.name && m.primary) && app.m.mons.len() > 1 && r.h > 50 {
+                        let pill = Rect::new(r.x + 8, r.y + 8, 70, 20);
+                        cv.rrect(vclip, xf.r(pill), xf.len(10), argb(110, 0, 0, 0));
+                        let tw = font::text_width_w("основной", 11.0, font::W::Semi);
+                        font::draw_text_w(cv, vclip, xf, pill.x + (pill.w - tw) / 2, pill.y + 14, "основной", 11.0, text_color(0.95), pill.w, font::W::Semi);
+                    }
+                }
+                // Where the pointer crosses on its own: the seam lights up (the desk's own rules).
+                let qs = app.map_screens(&px);
+                let lrs: Vec<Rect> = app.m.outputs.iter().map(|o| o.lr).collect();
+                if app.pdrag.is_none() && lrs.iter().all(|r| !r.is_empty()) {
+                    for (i, side, a, b) in crate::layout::auto_passages(&lrs) {
+                        let Some(q) = qs.get(i) else { continue };
+                        let (p0, p1) = (pp(q.at(side, a + 0.01)), pp(q.at(side, b - 0.01)));
+                        cv.line(vclip, p0, p1, 8.0 * s, argb(60, 158, 216, 255));
+                        cv.line(vclip, p0, p1, 2.4 * s, argb(255, 158, 216, 255));
+                    }
+                }
+                // The passages.
+                let hot = app.ptr.filter(|_| app.ldrag.is_none() && app.pdrag.is_none()).and_then(|(x, y)| app.cable_at(&px, x, y));
+                let (cs, _) = app.cables(&px);
+                for (k, c) in cs.iter().enumerate() {
+                    let Some(c) = c else { continue };
+                    let h = hot == Some(k);
+                    draw_one(app, cv, vclip, xf, c, false, h);
+                    if h {
+                        let b = cables::x_spot(c);
+                        let cc = pp(b);
+                        let rr = UNLINK_R as f32 * s;
+                        cv.rrect(vclip, Rect::new((cc.0 - rr).round() as i32, (cc.1 - rr).round() as i32, (2.0 * rr).round() as i32, (2.0 * rr).round() as i32), rr.round() as i32, argb(255, 217, 71, 92));
+                        let k = 3.6 * s;
+                        cv.line(vclip, (cc.0 - k, cc.1 - k), (cc.0 + k, cc.1 + k), 1.8 * s, 0xffff_ffff);
+                        cv.line(vclip, (cc.0 - k, cc.1 + k), (cc.0 + k, cc.1 - k), 1.8 * s, 0xffff_ffff);
+                    }
+                }
+                // The ports on the monitor under the pointer (or the one drawn from).
+                let knobs_on = match app.ldrag {
+                    Some(l) => Some(l.i),
+                    None if app.pdrag.is_none() => app.ptr.and_then(|(x, y)| app.knob_owner(&px, x, y)),
+                    None => None,
+                };
+                if let Some(i) = knobs_on {
+                    let r = px.r(app.m.outputs[i].plane).inflate(-2);
+                    let under = app.ptr.and_then(|(x, y)| app.knob_at(&px, x, y));
+                    for side in Side::ALL {
+                        let on = under == Some((i, side)) || app.ldrag.is_some_and(|l| l.side == side);
+                        let fill = if on { crate::look::accent() } else { argb(255, 27, 22, 40) };
+                        plug(cv, vclip, xf, knob(r, side), side, if on { 30.0 } else { 24.0 }, if on { 11.0 } else { 9.0 }, fill, crate::look::accent_light(0.2), true);
+                    }
+                }
+                // The passage being drawn: hanging from the port, or laid to the monitor under the pointer.
+                if let (Some(l), Some((x, y))) = (app.ldrag, app.ptr) {
+                    let r = px.r(app.m.outputs[l.i].plane).inflate(-2);
+                    match target {
+                        Some(t) => {
+                            let at = |n: &str| app.m.outputs.iter().position(|o| o.name == n).unwrap_or(usize::MAX);
+                            let mut links: Vec<(usize, Side, usize)> = app.m.links.iter().map(|(a, s, b)| (at(a), *s, at(b))).collect();
+                            links.push((l.i, l.side, t));
+                            let (cs, _) = cables::plan(&qs, &links, &|i, s| crate::layout::free_parts(&lrs, i, s));
+                            if let Some(Some(c)) = cs.last() {
+                                draw_one(app, cv, vclip, xf, c, true, false);
+                            }
+                        }
+                        None => draw_cable(cv, vclip, xf, &cables::sag(knob(r, l.side), (x, y), l.side), l.side, (true, false), true, false),
                     }
                 }
             }
