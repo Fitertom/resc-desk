@@ -472,6 +472,14 @@ pub struct Output {
     /// When a screencopy client (a stream: the portal, OBS) last asked for its picture (ms,
     /// `Desk::now_ms`; 0: never): while it reads, no direct scanout (it would read nothing new).
     pub captured_at: u32,
+    /// When a stream the GPU makes (capture.rs, gpu/grab.rs) last read it: a game may still
+    /// go straight to the monitor, the stream reads its buffer. `stream_cursor_at`: such a
+    /// stream wants the pointer in its picture (then it is in our frames, not on the plane).
+    pub streamed_at: u32,
+    pub stream_cursor_at: u32,
+    /// The client buffer the monitor shows straight now (drm.rs direct scanout); None: a
+    /// frame of ours.
+    pub scan_buf: Option<std::rc::Rc<crate::shm::Buffer>>,
     /// The pointer is on the monitor's cursor plane (drm.rs): not in our frame, moved by the
     /// card; `cursor_dirty`: it moved or changed since the backend last put it there.
     pub hw_cursor: bool,

@@ -568,23 +568,29 @@ pub fn set_cloexec(fd: RawFd, on: bool) {
 // raises SIGBUS. Like libwayland we catch it, map zero pages over the guarded
 // range and flag the buffer as broken instead of crashing the session.
 
-static GUARD_START: AtomicUsize = AtomicUsize::new(0);
-static GUARD_LEN: AtomicUsize = AtomicUsize::new(0);
-static GUARD_HIT: AtomicBool = AtomicBool::new(false);
+// Up to GUARDS ranges at once, from any thread (the screen-share copies run on their own).
+const GUARDS: usize = 8;
+static GUARD_START: [AtomicUsize; GUARDS] = [const { AtomicUsize::new(0) }; GUARDS];
+static GUARD_LEN: [AtomicUsize; GUARDS] = [const { AtomicUsize::new(0) }; GUARDS];
+static GUARD_HIT: [AtomicBool; GUARDS] = [const { AtomicBool::new(false) }; GUARDS];
+/// A slot taken (its range may not be set yet).
+static GUARD_USED: [AtomicBool; GUARDS] = [const { AtomicBool::new(false) }; GUARDS];
 static GUARD_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn sigbus_handler(sig: i32, info: *mut u8, _ctx: *mut c_void) {
     // siginfo_t.si_addr is at offset 16 on 64-bit Linux.
     let addr = unsafe { (info.add(16) as *const usize).read() };
-    let start = GUARD_START.load(Ordering::Relaxed);
-    let len = GUARD_LEN.load(Ordering::Relaxed);
-    if len != 0 && addr >= start && addr < start + len {
-        unsafe {
-            ffi::mmap(start as *mut c_void, len, ffi::PROT_READ | ffi::PROT_WRITE,
-                      ffi::MAP_FIXED | ffi::MAP_PRIVATE | ffi::MAP_ANONYMOUS, -1, 0);
+    for i in 0..GUARDS {
+        let start = GUARD_START[i].load(Ordering::Acquire);
+        let len = GUARD_LEN[i].load(Ordering::Acquire);
+        if len != 0 && addr >= start && addr < start + len {
+            unsafe {
+                ffi::mmap(start as *mut c_void, len, ffi::PROT_READ | ffi::PROT_WRITE,
+                          ffi::MAP_FIXED | ffi::MAP_PRIVATE | ffi::MAP_ANONYMOUS, -1, 0);
+            }
+            GUARD_HIT[i].store(true, Ordering::Release);
+            return;
         }
-        GUARD_HIT.store(true, Ordering::Relaxed);
-        return;
     }
     // Not ours: restore default action; returning re-executes and crashes normally.
     unsafe { ffi::signal(sig, ffi::SIG_DFL) };
@@ -606,12 +612,21 @@ fn install_sigbus() {
 /// Runs `f` with SIGBUS protection for `[ptr, ptr+len)`. Returns (result, faulted).
 pub fn with_sigbus_guard<R>(ptr: *const u8, len: usize, f: impl FnOnce() -> R) -> (R, bool) {
     install_sigbus();
-    GUARD_HIT.store(false, Ordering::Relaxed);
-    GUARD_START.store(ptr as usize, Ordering::Relaxed);
-    GUARD_LEN.store(len, Ordering::Relaxed);
+    // A free slot; with all taken (never, in practice), wait for one.
+    let slot = loop {
+        if let Some(i) = (0..GUARDS).find(|&i| GUARD_USED[i].compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok()) {
+            break i;
+        }
+        std::thread::yield_now();
+    };
+    GUARD_HIT[slot].store(false, Ordering::Relaxed);
+    GUARD_START[slot].store(ptr as usize, Ordering::Release);
+    GUARD_LEN[slot].store(len, Ordering::Release);
     let r = f();
-    GUARD_LEN.store(0, Ordering::Relaxed);
-    (r, GUARD_HIT.load(Ordering::Relaxed))
+    GUARD_LEN[slot].store(0, Ordering::Release);
+    let hit = GUARD_HIT[slot].load(Ordering::Acquire);
+    GUARD_USED[slot].store(false, Ordering::Release);
+    (r, hit)
 }
 
 #[cfg(test)]

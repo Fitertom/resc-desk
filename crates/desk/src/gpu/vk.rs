@@ -180,6 +180,10 @@ pub const TILING_DRM_FORMAT_MODIFIER: u32 = 1000158000;
 pub const TILING_LINEAR: u32 = 1;
 pub const FORMAT_R8G8B8A8_UNORM: u32 = 37;
 pub const FORMAT_FEATURE_SAMPLED_IMAGE: u32 = 1;
+pub const FORMAT_FEATURE_BLIT_SRC: u32 = 0x400;
+pub const FORMAT_FEATURE_BLIT_DST: u32 = 0x800;
+pub const FORMAT_FEATURE_TRANSFER_SRC: u32 = 0x4000;
+pub const FORMAT_FEATURE_TRANSFER_DST: u32 = 0x8000;
 pub const EXTERNAL_MEMORY_IMPORTABLE: u32 = 4;
 
 #[repr(C)]
@@ -1075,6 +1079,8 @@ fns!(Device {
     vkDestroyFence: fn(H, H, P);
     vkWaitForFences: fn(H, u32, *const H, u32, u64) -> i32;
     vkResetFences: fn(H, u32, *const H) -> i32;
+    vkGetFenceStatus: fn(H, H) -> i32;
+    vkCmdClearColorImage: fn(H, H, u32, *const [f32; 4], u32, *const SubresourceRange);
     vkCreateBuffer: fn(H, *const BufferCreateInfo, P, *mut H) -> i32;
     vkDestroyBuffer: fn(H, H, P);
     vkGetBufferMemoryRequirements: fn(H, H, *mut MemoryRequirements);

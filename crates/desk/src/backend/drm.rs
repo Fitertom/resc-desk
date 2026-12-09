@@ -896,6 +896,7 @@ impl Drm {
             }
         }
         // Back from scanout: our buffers are stale, the whole frame is drawn again.
+        d.outputs[oi].scan_buf = None;
         let leaving = std::mem::take(&mut self.mons[mi].scanning);
         if leaving {
             eprintln!("drm: {}: direct scanout off", self.mons[mi].name);
@@ -1550,6 +1551,7 @@ impl Drm {
             self.mons[mi].scanning = true;
         }
         let _ = self.cursor_plane(d, oi, mi);
+        d.outputs[oi].scan_buf = Some(buf.clone());
         let m = &mut self.mons[mi];
         if m.shown == Some(key) {
             // That picture is up already (only the pointer moved).
@@ -1770,6 +1772,10 @@ impl Drm {
             return false;
         }
         let o = &d.outputs[oi];
+        // A stream wants the pointer in its picture: it is in our frames then.
+        if crate::screencopy::captured(d.now_ms(), o.stream_cursor_at) {
+            return false;
+        }
         let cur = crate::render::Xf::new(o.x, o.y, o.scale).r(crate::render::cursor_rect(d));
         cur.w <= self.cursor_max.0 && cur.h <= self.cursor_max.1
     }

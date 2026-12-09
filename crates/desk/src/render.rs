@@ -663,6 +663,11 @@ pub fn scanout_check(d: &Desk, oi: usize, cursor_max: (i32, i32)) -> Result<(SKe
     if crate::screencopy::captured(d.now_ms(), o.captured_at) {
         return Err("a stream reads the monitor (screencopy): frames of ours");
     }
+    // A stream with the pointer in its picture, and the pointer here: frames of ours (the
+    // stream's picture has it then).
+    if crate::screencopy::captured(d.now_ms(), o.stream_cursor_at) && !cursor_rect(d).intersect(&orect).is_empty() {
+        return Err("a stream shows the pointer: frames of ours");
+    }
     for it in &items[i + 1..] {
         match it.elem {
             Elem::Overlays | Elem::Cursor => {}
@@ -696,6 +701,9 @@ pub fn scanout_check(d: &Desk, oi: usize, cursor_max: (i32, i32)) -> Result<(SKe
     }
     if dm.y_invert {
         return Err("its buffer is upside down");
+    }
+    if crate::screencopy::captured(d.now_ms(), o.streamed_at) && !d.gpu.as_ref().is_some_and(|g| g.grab_can_read(b)) {
+        return Err("a stream reads the monitor and cannot read the window's buffer");
     }
     // Ours over it: only the pointer, small enough for the cursor plane.
     let xf = Xf::new(o.x, o.y, o.scale);

@@ -395,6 +395,8 @@ fn main() {
             Some(w) if timeout < 0 || w < timeout => w,
             _ => timeout,
         };
+        // Screen-share frames on the GPU or being copied: looked at again within 1 ms.
+        let timeout = if capture::busy(&d) && (timeout < 0 || timeout > 1) { 1 } else { timeout };
         if let Err(e) = d.ep.wait(timeout, &mut evs) {
             eprintln!("epoll: {e}");
             break;
@@ -468,8 +470,11 @@ fn main() {
             }
         }
         screencopy::process(&mut d, be.as_mut());
+        let t_cap = std::time::Instant::now();
         capture::sync(&mut d);
+        capture::poll(&mut d);
         capture::process(&mut d, be.as_mut());
+        prof::since("loop: capture", t_cap);
         snip::process(&mut d, be.as_mut());
         if let Some(path) = d.pending_screenshot.take() {
             if let Ok(png) = ipc::screenshot(&mut d, be.as_mut(), "all", 1) {

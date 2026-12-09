@@ -844,7 +844,7 @@ fn dispatch(d: &mut Desk, ck: CKey, h: wl::wire::MsgHdr, iface: Iface, ver: u32)
             destroy_obj(d, ck, id);
         }
         Iface::ExtImageCopyCaptureManagerV1 => match parse!(d, ck, h, ext_image_copy_capture_manager_v1) {
-            ext_image_copy_capture_manager_v1::Request::CreateSession { session, source, options: _ } => crate::capture::create_session(d, ck, session, 1, source),
+            ext_image_copy_capture_manager_v1::Request::CreateSession { session, source, options } => crate::capture::create_session(d, ck, session, 1, source, options & 1 != 0),
             ext_image_copy_capture_manager_v1::Request::CreatePointerCursorSession { session, .. } => {
                 // No pointer pictures apart: the pointer is in the picture.
                 new_obj(d, ck, session, Iface::ExtImageCopyCaptureCursorSessionV1, 1, Data::None);

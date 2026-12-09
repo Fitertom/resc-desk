@@ -28,6 +28,10 @@ impl Pool {
     pub fn size(&self) -> usize {
         self.size.get()
     }
+    /// Its memory's fd, for a thread that writes into it (capture.rs).
+    pub fn dup_fd(&self) -> Option<OwnedFd> {
+        self.fd.try_clone().ok()
+    }
 }
 
 pub struct Buffer {

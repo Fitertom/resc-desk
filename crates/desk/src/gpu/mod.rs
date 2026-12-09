@@ -19,7 +19,9 @@
 //! the same memory (DRM format modifiers), sampled where it is. The client's GPU work on it
 //! is waited for on the GPU (its fence as a sync_file, Linux 6.0+); the image is taken from
 //! the "foreign" queue family before drawing and given back after.
+mod grab;
 mod vk;
+pub use grab::{GrabDst, GrabPart, GrabSrc};
 
 use crate::desk::Desk;
 use crate::geom::{Damage, Rect};
@@ -331,6 +333,8 @@ pub struct Gpu {
     dma_formats: Vec<(u32, u64)>,
     /// Imported dma-bufs, per wl_buffer (its address; the Weak says when it is gone).
     imports: HashMap<usize, Import>,
+    /// Screen-share frames (grab.rs).
+    grabs: grab::Grabs,
 }
 
 /// The live wallpaper's work for one output's frame (livewall.rs): each step's segments in the
@@ -836,6 +840,12 @@ impl Gpu {
             None
         };
         let dma_formats = if dma_ok && drm_dev.is_some() { Self::dma_formats(i, pd) } else { Vec::new() };
+        // A stream's dma-buf blitted into; a game's blitted from.
+        let mut grabs = grab::Grabs::default();
+        if dma_ok && drm_dev.is_some() && std::env::var("RESC_GRAB_DMABUF").map_or(true, |v| v != "0") {
+            grabs.dst_formats = grab::group(&grab::probe(i, pd, usage::TRANSFER_DST, FORMAT_FEATURE_BLIT_DST | FORMAT_FEATURE_TRANSFER_DST));
+            grabs.src_formats = grab::probe(i, pd, usage::TRANSFER_SRC, FORMAT_FEATURE_BLIT_SRC | FORMAT_FEATURE_TRANSFER_SRC);
+        }
         let prio = 1.0f32;
         let qci = DeviceQueueCreateInfo { s_type: st::DEVICE_QUEUE_CREATE_INFO, p_next: std::ptr::null(), flags: 0, family, count: 1, priorities: &prio };
         let dr = DynamicRenderingFeatures { s_type: ST_DYNAMIC_RENDERING_FEATURES, p_next: std::ptr::null_mut(), dynamic_rendering: 1 };
@@ -918,7 +928,12 @@ impl Gpu {
             sem_fns,
             drm_dev,
             imports: HashMap::new(),
+            grabs,
         };
+        if gpu.dma.is_none() {
+            gpu.grabs.dst_formats.clear();
+            gpu.grabs.src_formats.clear();
+        }
         gpu.setup(family)?;
         Ok(gpu)
     }
@@ -1449,6 +1464,21 @@ impl Gpu {
 
     /// A client's dma-buf as a sampled image over its memory.
     unsafe fn import(&self, dm: &crate::dmabuf::Dmabuf) -> R<Tex> {
+        let image = self.import_image(dm, usage::SAMPLED)?;
+        let opaque = !crate::dmabuf::has_alpha(dm.format);
+        let set = match self.set(image.view, self.s_lin, false) {
+            Ok(s) => s,
+            Err(e) => {
+                self.free_image(&image);
+                return Err(e);
+            }
+        };
+        Ok(Tex { img: image, set, w: dm.w, h: dm.h, opaque, fresh: false })
+    }
+
+    /// A client's dma-buf as an image over its memory, for `use_` (sampled, or copied from
+    /// or into: the screen-share frames).
+    unsafe fn import_image(&self, dm: &crate::dmabuf::Dmabuf, use_: u32) -> R<Image> {
         let dma = self.dma.as_ref().ok_or("no dma-buf import")?;
         let null = std::ptr::null();
         let vf = vk_format(dm.format);
@@ -1471,7 +1501,7 @@ impl Gpu {
             array_layers: 1,
             samples: 1,
             tiling: TILING_DRM_FORMAT_MODIFIER,
-            usage: usage::SAMPLED,
+            usage: use_,
             sharing: 0,
             qf_count: 0,
             qfs: null as *const u32,
@@ -1526,15 +1556,7 @@ impl Gpu {
             (self.f.vkFreeMemory)(self.dev, mem, null);
             return fail("vkCreateImageView (dma-buf)".into());
         }
-        let image = Image { img, mem, view };
-        let set = match self.set(view, self.s_lin, false) {
-            Ok(s) => s,
-            Err(e) => {
-                self.free_image(&image);
-                return Err(e);
-            }
-        };
-        Ok(Tex { img: image, set, w: dm.w, h: dm.h, opaque, fresh: false })
+        Ok(Image { img, mem, view })
     }
 
     /// The dma-buf behind `b` ready to draw: (set, size, image, first use, semaphore to wait
@@ -3409,6 +3431,7 @@ impl Drop for Gpu {
         unsafe {
             let null = std::ptr::null();
             (self.f.vkDeviceWaitIdle)(self.dev);
+            self.grab_drop();
             if let Some(t) = self.pq_lut.take() {
                 self.free_tex(&t);
             }

@@ -10,9 +10,19 @@
 //!   they are laid out, at most 3840 px wide.
 //!
 //! A frame is answered once something new was drawn where it looks (the first one at once),
-//! so a still screen costs nothing. While a monitor is read no game goes straight to it
-//! (screencopy::captured: frames of ours, or the stream would see nothing new).
-//! Buffers: shared memory, XRGB8888. The pointer is in the picture as shown.
+//! so a still screen costs nothing.
+//!
+//! With the GPU drawing (gpu/grab.rs) a stream costs about nothing: the frame already drawn
+//! is blitted into the stream's buffer on the GPU, nothing waited for on this thread. A
+//! dma-buf buffer (the portal allocates one when PipeWire's consumer takes them) never
+//! reaches the CPU; a shared-memory one is filled from the GPU's copy on a thread of its
+//! own. A game going straight to the monitor (direct scanout) keeps doing so: its buffer is
+//! what is blitted. A stream that wants the pointer gets it in our frames (not the cursor
+//! plane), and a game under the pointer then goes through our frames too.
+//!
+//! Without the GPU: the frame read back on this thread (the CPU renderer's own pixels), and
+//! no game straight to the monitor while it is read (screencopy::captured).
+//! Buffers: shared memory (XRGB/ARGB8888) or, with the GPU, a dma-buf.
 use crate::backend::Backend;
 use crate::desk::Desk;
 use crate::geom::Rect;
@@ -41,6 +51,8 @@ pub struct Session {
     pub stopped: bool,
     /// What was last sent: the frame counts of the outputs it reads then.
     pub last: u64,
+    /// The pointer in the picture (options paint_cursors).
+    pub cursor: bool,
 }
 
 pub struct Frame {
@@ -57,6 +69,16 @@ pub struct Pending {
     buffer: Rc<Buffer>,
 }
 
+/// A frame the GPU is making (gpu/grab.rs ticket), then (shared memory) a thread copying it.
+pub struct Flight {
+    client: CKey,
+    frame: ObjId,
+    buffer: Rc<Buffer>,
+    ticket: u64,
+    w: i32,
+    h: i32,
+}
+
 /// A toplevel handle sent to a list: the window (None: «Все мониторы») and what was told.
 pub struct Handle {
     pub client: CKey,
@@ -70,6 +92,11 @@ pub struct Handle {
 #[derive(Default)]
 pub struct State {
     pub pending: Vec<Pending>,
+    /// Being made by the GPU, and being copied into shared memory.
+    pub flying: Vec<Flight>,
+    pub copying: Vec<Flight>,
+    /// The copying threads' answers: (ticket, done).
+    copied: Option<(std::sync::mpsc::Sender<(u64, bool)>, std::sync::mpsc::Receiver<(u64, bool)>)>,
     /// Toplevel list objects (client, object), until stopped.
     pub lists: Vec<(CKey, ObjId)>,
     pub handles: Vec<Handle>,
@@ -273,30 +300,46 @@ pub fn source_for_toplevel(d: &Desk, ck: CKey, handle: ObjId) -> Data {
     }
 }
 
-fn send_constraints(c: &mut Client, session: ObjId, w: i32, h: i32) {
+/// What a stream's dma-buf may be (format, modifiers) and the GPU's dev_t: the GPU makes the
+/// frames. None: shared memory.
+fn dmabuf_offer(d: &Desk) -> Option<(u64, Vec<(u32, Vec<u64>)>)> {
+    let g = d.gpu.as_ref()?;
+    let (dev, f) = g.grab_dmabuf()?;
+    Some((dev, f.to_vec()))
+}
+
+fn send_constraints(d: &mut Desk, ck: CKey, session: ObjId, w: i32, h: i32) {
+    let offer = dmabuf_offer(d);
+    let c = &mut d.clients[ck];
     ext_image_copy_capture_session_v1::evt::buffer_size(&mut c.conn, session, w as u32, h as u32);
     ext_image_copy_capture_session_v1::evt::shm_format(&mut c.conn, session, FMT_XRGB8888);
+    if let Some((dev, formats)) = offer {
+        ext_image_copy_capture_session_v1::evt::dmabuf_device(&mut c.conn, session, &dev.to_ne_bytes());
+        for (f, mods) in formats {
+            let bytes: Vec<u8> = mods.iter().flat_map(|m| m.to_ne_bytes()).collect();
+            ext_image_copy_capture_session_v1::evt::dmabuf_format(&mut c.conn, session, f, &bytes);
+        }
+    }
     ext_image_copy_capture_session_v1::evt::done(&mut c.conn, session);
 }
 
 /// create_session: its constraints at once (or stopped: the source is gone).
-pub fn create_session(d: &mut Desk, ck: CKey, session: ObjId, ver: u32, source: ObjId) {
+pub fn create_session(d: &mut Desk, ck: CKey, session: ObjId, ver: u32, source: ObjId, cursor: bool) {
     let src = match d.clients.get(ck).and_then(|c| c.obj(source)).map(|o| &o.data) {
         Some(Data::CaptureSource(s)) => *s,
         _ => None,
     };
     let sz = src.and_then(|s| size(d, s));
     let (w, h) = sz.unwrap_or((1, 1));
-    let s = Session { source: src.unwrap_or(Source::All), w, h, stopped: sz.is_none(), last: 0 };
+    let s = Session { source: src.unwrap_or(Source::All), w, h, stopped: sz.is_none(), last: 0, cursor };
     let stopped = s.stopped;
     if !d.clients[ck].insert(session, Iface::ExtImageCopyCaptureSessionV1, ver, Data::CaptureSession(Box::new(s))) {
         return;
     }
-    let c = &mut d.clients[ck];
     if stopped {
-        ext_image_copy_capture_session_v1::evt::stopped(&mut c.conn, session);
+        ext_image_copy_capture_session_v1::evt::stopped(&mut d.clients[ck].conn, session);
     } else {
-        send_constraints(c, session, w, h);
+        send_constraints(d, ck, session, w, h);
     }
 }
 
@@ -331,10 +374,10 @@ pub fn capture(d: &mut Desk, ck: CKey, frame: ObjId) {
         return;
     };
     let sess = match d.clients[ck].obj(session).map(|o| &o.data) {
-        Some(Data::CaptureSession(s)) => Some((s.stopped, s.w, s.h, s.source)),
+        Some(Data::CaptureSession(s)) => Some((s.stopped, s.w, s.h, s.source, s.cursor)),
         _ => None,
     };
-    let Some((stopped, w, h, source)) = sess else {
+    let Some((stopped, w, h, source, cursor)) = sess else {
         fail(d, ck, frame, 2);
         return;
     };
@@ -346,22 +389,38 @@ pub fn capture(d: &mut Desk, ck: CKey, frame: ObjId) {
         Some(Data::Buffer(b)) => Some(b.clone()),
         _ => None,
     };
-    let ok = buffer.as_ref().is_some_and(|b| {
-        b.dmabuf.is_none() && b.solid.is_none() && (b.format == FMT_XRGB8888 || b.format == FMT_ARGB8888) && b.w == w && b.h == h && b.stride >= w * 4 && b.valid_for_pool()
+    let offer = dmabuf_offer(d);
+    let ok = buffer.as_ref().is_some_and(|b| match &b.dmabuf {
+        Some(dm) => dm.w == w && dm.h == h && offer.as_ref().is_some_and(|(_, fs)| fs.iter().any(|(f, ms)| *f == dm.format && ms.contains(&dm.modifier))),
+        None => b.solid.is_none() && (b.format == FMT_XRGB8888 || b.format == FMT_ARGB8888) && b.w == w && b.h == h && b.stride >= w * 4 && b.valid_for_pool(),
     });
     let Some(buffer) = buffer.filter(|_| ok) else {
         fail(d, ck, frame, 1);
         return;
     };
-    // Read: frames of ours on what it looks at (no game straight to the monitor).
+    // Read: with the GPU, the frames as they are (a game's straight to the monitor too);
+    // without, frames of ours (no game straight to the monitor).
     let now = d.now_ms().max(1);
+    let gpu = d.gpu.is_some();
     for oi in counter(d, source).0 {
         let o = &mut d.outputs[oi];
-        if !crate::screencopy::captured(now, o.captured_at) {
+        let was = if gpu { o.streamed_at } else { o.captured_at };
+        if !crate::screencopy::captured(now, was) {
             let r = o.rect();
             o.damage.add(r);
         }
-        o.captured_at = now;
+        if gpu {
+            o.streamed_at = now;
+            if cursor {
+                // The pointer leaves the cursor plane for our frames: drawn where it is.
+                if !crate::screencopy::captured(now, o.stream_cursor_at) {
+                    o.cursor_dirty = true;
+                }
+                o.stream_cursor_at = now;
+            }
+        } else {
+            o.captured_at = now;
+        }
         o.wants_frame = true;
     }
     d.capture.pending.push(Pending { client: ck, frame, session, buffer });
@@ -370,6 +429,9 @@ pub fn capture(d: &mut Desk, ck: CKey, frame: ObjId) {
 /// The frame object went: its capture with it.
 pub fn frame_gone(d: &mut Desk, ck: CKey, frame: ObjId) {
     d.capture.pending.retain(|p| !(p.client == ck && p.frame == frame));
+    // In flight: the GPU's or the thread's work ends unanswered (its id may come again).
+    d.capture.flying.retain(|p| !(p.client == ck && p.frame == frame));
+    d.capture.copying.retain(|p| !(p.client == ck && p.frame == frame));
 }
 
 /// After drawing (main loop): sizes that changed restart their sessions' constraints, gone
@@ -412,7 +474,7 @@ pub fn process(d: &mut Desk, b: &mut dyn Backend) {
                     s.h = nh;
                     s.last = 0;
                 });
-                send_constraints(&mut d.clients[p.client], p.session, nw, nh);
+                send_constraints(d, p.client, p.session, nw, nh);
                 fail(d, p.client, p.frame, 1);
                 continue;
             }
@@ -422,6 +484,29 @@ pub fn process(d: &mut Desk, b: &mut dyn Backend) {
         if last != 0 && n <= last {
             d.capture.pending.push(p);
             continue;
+        }
+        // The GPU makes it (a dma-buf must be).
+        if d.gpu.is_some() {
+            match grab(d, source, &p.buffer, w, h) {
+                Ok(ticket) => {
+                    set_session(d, p.client, p.session, |s| s.last = n.max(1));
+                    d.capture.flying.push(Flight { client: p.client, frame: p.frame, buffer: p.buffer, ticket, w, h });
+                    continue;
+                }
+                Err(e) if p.buffer.dmabuf.is_some() => {
+                    eprintln!("capture: {e}");
+                    fail(d, p.client, p.frame, 0);
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("capture: {e} (read back instead)");
+                    // Read back: frames of ours from now on (a game's buffer is not ours to read).
+                    let now = d.now_ms().max(1);
+                    for &oi in &outs {
+                        d.outputs[oi].captured_at = now;
+                    }
+                }
+            }
         }
         for &oi in &outs {
             if !shots.iter().any(|(o, _)| *o == oi) {
@@ -487,14 +572,135 @@ pub fn process(d: &mut Desk, b: &mut dyn Backend) {
             continue;
         }
         set_session(d, p.client, p.session, |s| s.last = n.max(1));
-        let c = &mut d.clients[p.client];
-        ext_image_copy_capture_frame_v1::evt::transform(&mut c.conn, p.frame, 0);
-        ext_image_copy_capture_frame_v1::evt::damage(&mut c.conn, p.frame, 0, 0, w, h);
-        let ns = sys::now_ns();
-        let sec = ns / 1_000_000_000;
-        ext_image_copy_capture_frame_v1::evt::presentation_time(&mut c.conn, p.frame, (sec >> 32) as u32, sec as u32, (ns % 1_000_000_000) as u32);
-        ext_image_copy_capture_frame_v1::evt::ready(&mut c.conn, p.frame);
+        ready(d, p.client, p.frame, w, h);
     }
+}
+
+fn ready(d: &mut Desk, ck: CKey, frame: ObjId, w: i32, h: i32) {
+    let Some(c) = d.clients.get_mut(ck).filter(|c| c.dead.is_none() && c.obj(frame).is_some()) else { return };
+    ext_image_copy_capture_frame_v1::evt::transform(&mut c.conn, frame, 0);
+    ext_image_copy_capture_frame_v1::evt::damage(&mut c.conn, frame, 0, 0, w, h);
+    let ns = sys::now_ns();
+    let sec = ns / 1_000_000_000;
+    ext_image_copy_capture_frame_v1::evt::presentation_time(&mut c.conn, frame, (sec >> 32) as u32, sec as u32, (ns % 1_000_000_000) as u32);
+    ext_image_copy_capture_frame_v1::evt::ready(&mut c.conn, frame);
+}
+
+/// The frame of `source` started on the GPU into `buf` (w×h): the parts each monitor gives,
+/// from our last frame or the game's buffer it shows straight.
+fn grab(d: &mut Desk, source: Source, buf: &Rc<Buffer>, w: i32, h: i32) -> Result<u64, String> {
+    use crate::gpu::{GrabDst, GrabPart, GrabSrc};
+    let g = d.gpu.as_ref().ok_or("no GPU")?;
+    let src = |oi: usize| {
+        let o = &d.outputs[oi];
+        match &o.scan_buf {
+            Some(b) if g.grab_can_read(b) => GrabSrc::Buffer(b.clone()),
+            _ => GrabSrc::Output(o.id),
+        }
+    };
+    let parts: Vec<GrabPart> = match source {
+        Source::All => {
+            let (bounds, k) = all_layout(d).ok_or("no monitors")?;
+            (0..d.outputs.len())
+                .map(|oi| {
+                    let o = &d.outputs[oi];
+                    let r = o.rect();
+                    let to = Rect::from_edges(
+                        (((r.x - bounds.x) as f64) * k).round() as i32,
+                        (((r.y - bounds.y) as f64) * k).round() as i32,
+                        (((r.x1() - bounds.x) as f64) * k).round() as i32,
+                        (((r.y1() - bounds.y) as f64) * k).round() as i32,
+                    )
+                    .intersect(&Rect::new(0, 0, w, h));
+                    GrabPart { src: src(oi), from: Rect::new(0, 0, o.pw, o.ph), to }
+                })
+                .filter(|p| !p.to.is_empty())
+                .collect()
+        }
+        _ => {
+            let (oi, r) = region(d, source).ok_or("the source is gone")?;
+            vec![GrabPart { src: src(oi), from: r, to: Rect::new(0, 0, w, h) }]
+        }
+    };
+    let dst = if buf.dmabuf.is_some() { GrabDst::Dmabuf(buf.clone()) } else { GrabDst::Host };
+    d.gpu.as_mut().unwrap().grab(&dst, w, h, &parts)
+}
+
+/// Whether frames are on their way (the main loop then looks again within a millisecond).
+pub fn busy(d: &Desk) -> bool {
+    !d.capture.flying.is_empty() || !d.capture.copying.is_empty()
+}
+
+/// Frames the GPU finished: a dma-buf one is ready; a shared-memory one goes to a thread
+/// that copies it into the client's memory; copies done are ready.
+pub fn poll(d: &mut Desk) {
+    if !busy(d) {
+        return;
+    }
+    let done = d.gpu.as_mut().map(|g| g.grab_poll()).unwrap_or_default();
+    for (ticket, host) in done {
+        let Some(i) = d.capture.flying.iter().position(|f| f.ticket == ticket) else {
+            if let Some(g) = d.gpu.as_mut() {
+                g.grab_free(ticket);
+            }
+            continue;
+        };
+        let f = d.capture.flying.remove(i);
+        let Some(ptr) = host else {
+            ready(d, f.client, f.frame, f.w, f.h);
+            continue;
+        };
+        // Into the client's memory, off this thread.
+        let job = f.buffer.pool.as_ref().and_then(|p| Some((p.dup_fd()?, p.size())));
+        let Some((fd, size)) = job else {
+            d.gpu.as_mut().unwrap().grab_free(ticket);
+            fail(d, f.client, f.frame, 0);
+            continue;
+        };
+        let tx = d.capture.copied.get_or_insert_with(std::sync::mpsc::channel).0.clone();
+        let (off, stride, w, h) = (f.buffer.offset, f.buffer.stride as usize, f.w as usize, f.h as usize);
+        let src = ptr as usize;
+        std::thread::spawn(move || {
+            let ok = copy_into(fd, size, off, stride, w, h, src as *const u32);
+            let _ = tx.send((ticket, ok));
+        });
+        d.capture.copying.push(f);
+    }
+    let answers: Vec<(u64, bool)> = d.capture.copied.as_ref().map(|(_, rx)| rx.try_iter().collect()).unwrap_or_default();
+    for (ticket, ok) in answers {
+        if let Some(g) = d.gpu.as_mut() {
+            g.grab_free(ticket);
+        }
+        let Some(i) = d.capture.copying.iter().position(|f| f.ticket == ticket) else { continue };
+        let f = d.capture.copying.remove(i);
+        if ok {
+            ready(d, f.client, f.frame, f.w, f.h);
+        } else {
+            f.buffer.broken.set(true);
+            fail(d, f.client, f.frame, 0);
+        }
+    }
+}
+
+/// w×h pixels at `src` (tightly packed) into the shared memory behind `fd` (at `off`, rows
+/// `stride` bytes apart), opaque. False: the memory is not there (the client cut it).
+fn copy_into(fd: std::os::fd::OwnedFd, size: usize, off: usize, stride: usize, w: usize, h: usize, src: *const u32) -> bool {
+    use std::os::fd::AsFd;
+    if off + stride * h > size || stride < w * 4 || stride % 4 != 0 || off % 4 != 0 {
+        return false;
+    }
+    let Ok(m) = sys::Mmap::map(fd.as_fd(), size, true, true) else { return false };
+    let ((), faulted) = sys::with_sigbus_guard(m.ptr, m.len, || unsafe {
+        let base = m.ptr.add(off) as *mut u32;
+        for y in 0..h {
+            let s = std::slice::from_raw_parts(src.add(y * w), w);
+            let t = std::slice::from_raw_parts_mut(base.add(y * stride / 4), w);
+            for (o, &v) in t.iter_mut().zip(s) {
+                *o = v | 0xff00_0000;
+            }
+        }
+    });
+    !faulted
 }
 
 fn set_session(d: &mut Desk, ck: CKey, session: ObjId, f: impl FnOnce(&mut Session)) {
