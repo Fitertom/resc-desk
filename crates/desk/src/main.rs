@@ -63,6 +63,7 @@ mod state;
 mod textedit;
 mod wallpaper;
 mod winanim;
+mod virt;
 mod wm;
 mod x11;
 mod xwm;
@@ -345,6 +346,8 @@ fn main() {
         let _ = c.set_nonblocking(true);
         let _ = d.ep.add(c.as_raw_fd(), TOK_IPC, sys::EPOLLIN);
     }
+    // Virtual monitors for other programs (virt.rs): around the backend of the real ones.
+    let mut be: Box<dyn Backend> = Box::new(virt::Virt::wrap(be, &mut d, format!("{runtime}/resc-desk-{socket_name}.virt")));
     let house = sys::TimerFd::new().expect("timerfd");
     house.arm(1_000_000_000, 1_000_000_000);
     let _ = d.ep.add(house.fd.as_raw_fd(), TOK_TIMER, sys::EPOLLIN);
@@ -414,6 +417,7 @@ fn main() {
                     _ => {}
                 },
                 TOK_BACKEND => be.dispatch(&mut d, tok),
+                virt::TOK_VIRT => be.dispatch(&mut d, tok),
                 TOK_CLIP => clipboard::readable(&mut d, tok),
                 TOK_XWM => xwm::dispatch(&mut d, tok, ev),
                 TOK_PULSE => tray::readable(&mut d),
