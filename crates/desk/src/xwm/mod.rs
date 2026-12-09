@@ -932,6 +932,8 @@ impl Xwm {
                 match wk {
                     Some(k) if on && !now => crate::wm::maximize(d, k),
                     Some(k) if !on && now => crate::wm::restore(d, k),
+                    // Its own restore button while we hold it fullscreen: back to a window.
+                    Some(k) if !on && d.windows[k].tile == Tile::Fullscreen => crate::wm::fullscreen(d, k, false, None),
                     Some(_) => {}
                     None => xw.want_max = on,
                 }
@@ -1109,7 +1111,9 @@ impl Xwm {
     }
 
     /// Shown for the first time: what it asked for, or what it is (a borderless window the
-    /// size of a monitor is a game in fullscreen).
+    /// size of a monitor is a game in fullscreen; one that says it can be resized smaller, a
+    /// program opening as big as it last was — Steam — is maximized instead, with a window's
+    /// size to go back to).
     fn after_map(&mut self, d: &mut Desk, wk: WKey) {
         let w = d.windows[wk].x11;
         let Some(xw) = self.wins.get(&w) else { return };
@@ -1123,7 +1127,17 @@ impl Xwm {
             let fits = |oi: usize| d.outputs.get(oi).map_or(false, |o| g.w >= o.lw() && g.h >= o.lh());
             let oi = at.filter(|&oi| fits(oi)).or_else(|| (0..d.outputs.len()).find(|&oi| fits(oi)));
             if let Some(oi) = oi {
-                crate::wm::fullscreen(d, wk, true, Some(oi));
+                let (lw, lh) = (d.outputs[oi].lw(), d.outputs[oi].lh());
+                if resizable(xw.min, xw.max, lw, lh) {
+                    let min = xw.min;
+                    d.windows[wk].output = oi;
+                    crate::wm::maximize(d, wk);
+                    let wa = crate::wm::workarea(d, oi);
+                    let (w, h) = ((wa.w * 3 / 4).max(min.0).min(wa.w), (wa.h * 3 / 4).max(min.1).min(wa.h));
+                    d.windows[wk].restore = crate::geom::Rect::new(wa.x + (wa.w - w) / 2, wa.y + (wa.h - h) / 2, w, h);
+                } else {
+                    crate::wm::fullscreen(d, wk, true, Some(oi));
+                }
             }
         }
     }
@@ -1340,4 +1354,23 @@ pub fn xwayland_gone(d: &mut Desk, why: &str) {
     x.client = None;
     x.gone(d, why);
     d.xwm = Some(x);
+}
+
+/// WM_NORMAL_HINTS of a program that can be resized below a `lw`×`lh` monitor: a smallest
+/// size under it and no fixed size. A game in borderless fullscreen says neither.
+fn resizable(min: (i32, i32), max: (i32, i32), lw: i32, lh: i32) -> bool {
+    let fixed = max.0 > 0 && max.0 <= min.0 && max.1 <= min.1;
+    min.0 > 0 && min.1 > 0 && min.0 < lw && min.1 < lh && !fixed
+}
+
+#[cfg(test)]
+mod resizable_tests {
+    #[test]
+    fn steam_is_a_program_a_game_is_not() {
+        // Steam: smallest 1010×600, no largest.
+        assert!(super::resizable((1010, 600), (0, 0), 3440, 1440));
+        // A game: no hints, or one fixed size.
+        assert!(!super::resizable((0, 0), (0, 0), 3440, 1440));
+        assert!(!super::resizable((3440, 1440), (3440, 1440), 3440, 1440));
+    }
 }
