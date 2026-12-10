@@ -29,6 +29,8 @@ const NAV_H: i32 = 40;
 const BTN_W: i32 = 132;
 const BTN_H: i32 = 32;
 const TOP: i32 = 78;
+/// The settings window is drawn at most once per this many ms (60 Hz).
+const FRAME_MS: u64 = 16;
 /// The ambient color (look.rs: the wallpaper's, as Liquify takes a cover's), straight RGB.
 fn accent_rgb() -> [f32; 3] {
     let c = crate::look::accent();
@@ -48,6 +50,9 @@ enum Page {
     Glass,
     Wallpaper,
     Displays,
+    /// A small screen on the cooler or in the case (hongtai-panel), and the light shows.
+    Lcd,
+    Rgb,
     Sound,
     Bluetooth,
     Net,
@@ -55,11 +60,13 @@ enum Page {
     About,
 }
 
-const PAGES: [(Page, &str, &str); 9] = [
+const PAGES: [(Page, &str, &str); 11] = [
     (Page::Look, "Оформление", "preferences-desktop-theme"),
     (Page::Glass, "Стекло", "preferences-desktop-effects;preferences-system-windows;preferences-desktop-theme"),
     (Page::Wallpaper, "Обои", "preferences-desktop-wallpaper;preferences-desktop-background"),
     (Page::Displays, "Мониторы", "preferences-desktop-display"),
+    (Page::Lcd, "Мини-экран", "video-display;computer;preferences-desktop-display"),
+    (Page::Rgb, "Подсветка", "preferences-color;applications-graphics;preferences-desktop-theme"),
     (Page::Sound, "Звук", "preferences-desktop-sound;audio-volume-high;multimedia-volume-control"),
     (Page::Bluetooth, "Bluetooth", "bluetooth;preferences-system-bluetooth;bluetooth-active;blueman"),
     (Page::Net, "Сеть", "network-wireless;preferences-system-network;network-workgroup"),
@@ -150,6 +157,8 @@ enum Sw {
     AppGlass,
     /// «Сеть»: the hotspot (net.rs).
     Hotspot,
+    /// «Мини-экран»: the sensors over the pictures.
+    LcdOverlay,
 }
 
 /// A text field: the mouse button's own action, the hotspot's name and password.
@@ -174,6 +183,8 @@ enum Sl {
     PBezel,
     /// The chosen app's window corners.
     PRadius,
+    /// «Мини-экран»: the backlight.
+    LcdBri,
 }
 
 /// A choice of one among a few (life.rs: how programs start and windows close).
@@ -200,9 +211,16 @@ enum Ch {
     App,
     /// «Сеть»: the hotspot's band.
     Band,
+    /// «Мини-экран»: what it shows, how, and how it is mounted (minipanel.rs).
+    LcdMode,
+    LcdLayout,
+    LcdVis,
+    LcdFit,
+    LcdFps,
+    LcdRot,
 }
 
-const ALL_CH: [Ch; 14] = [Ch::Launch, Ch::Close, Ch::Place, Ch::Project, Ch::Mon, Ch::Res, Ch::Hz, Ch::Rot, Ch::MBtn, Ch::MLayer, Ch::MAct, Ch::WallMon, Ch::App, Ch::Band];
+const ALL_CH: [Ch; 20] = [Ch::Launch, Ch::Close, Ch::Place, Ch::Project, Ch::Mon, Ch::Res, Ch::Hz, Ch::Rot, Ch::MBtn, Ch::MLayer, Ch::MAct, Ch::WallMon, Ch::App, Ch::Band, Ch::LcdMode, Ch::LcdLayout, Ch::LcdVis, Ch::LcdFit, Ch::LcdFps, Ch::LcdRot];
 
 const BANDS: [&str; 2] = ["2,4 ГГц — дальше бьёт и проходит сквозь стены", "5 ГГц — быстрее и с меньшей задержкой: для VR по воздуху"];
 
@@ -231,6 +249,11 @@ enum Btn {
     Update,
     /// «Стекло» → «Отдельное приложение»: back to the defaults.
     AppReset,
+    /// «Мини-экран»: hongtai-panel's own window (pictures and videos).
+    LcdGui,
+    /// «Подсветка»: play or stop the show `shows[i]`; put back lights a broken show left.
+    Show(u8),
+    Restore,
 }
 
 /// Where the update is (update.rs runs on a thread of its own).
@@ -563,7 +586,7 @@ struct App {
     /// The chosen output (0) and input (1) device, flowing between rows.
     devs: [Option<Drop>; 2],
     /// The chosen option of each `Ch`, flowing between rows.
-    chs: [Option<Drop>; 14],
+    chs: [Option<Drop>; 20],
     /// «Обои»: 0 all the monitors, else the monitor (`m.mons[i - 1]`) whose own picture the tiles set.
     wall_mon: usize,
     /// The glass place the «Стекло» page sets.
@@ -619,6 +642,17 @@ struct App {
     pulse_err: Option<String>,
     /// Bluetooth (bt.rs): its thread, started with the page.
     bt: Option<crate::bt::Bt>,
+    /// «Мини-экран»: hongtai-panel's config and service as last read; what went wrong.
+    lcd: crate::minipanel::Lcd,
+    lcd_err: Option<String>,
+    /// A list that drops down (`App::drops`), opened: it shows every option until one is picked.
+    ch_open: Option<Ch>,
+    /// «Подсветка»: the shows (None: edit-lights not installed), the one playing, whether a
+    /// broken show left the lights in its colours, when this was last read (ns).
+    shows: Option<Vec<crate::minipanel::Show>>,
+    show_on: Option<String>,
+    lights_left: bool,
+    show_read: u64,
 }
 
 /// A monitor dragged on the layout: its output, where it was taken (mm, from its corner),
@@ -1038,6 +1072,12 @@ impl App {
             Ch::MLayer => self.mlayer,
             Ch::WallMon => self.wall_mon.min(self.m.mons.len()),
             Ch::Band => self.hs_want.2 as usize,
+            Ch::LcdMode => self.lcd.mode_idx(),
+            Ch::LcdLayout => crate::minipanel::LAYOUTS.iter().position(|(k, _)| *k == self.lcd.layout).unwrap_or(0),
+            Ch::LcdVis => crate::minipanel::VIS.iter().position(|k| *k == self.lcd.visualizer).unwrap_or(0),
+            Ch::LcdFit => crate::minipanel::FITS.iter().position(|(k, _)| *k == self.lcd.fit).unwrap_or(0),
+            Ch::LcdFps => crate::minipanel::FPS.iter().position(|f| *f == self.lcd.fps).unwrap_or(0),
+            Ch::LcdRot => crate::minipanel::ROTS.iter().position(|r| *r == self.lcd.rotation).unwrap_or(2),
             Ch::MAct => {
                 let cur = self.mbind(self.mbtn, self.mlayer);
                 MOUSE_ACTS.iter().position(|(_, s)| *s == cur).unwrap_or(MOUSE_ACTS.len())
@@ -1284,6 +1324,18 @@ impl App {
                 .collect(),
             Ch::MLayer => st(&["Обычно", "Пока зажата кнопка G-Shift"]),
             Ch::Band => st(&BANDS),
+            Ch::LcdMode => crate::minipanel::MODES.iter().map(|(_, l)| l.to_string()).collect(),
+            Ch::LcdLayout => crate::minipanel::LAYOUTS.iter().map(|(_, l)| l.to_string()).collect(),
+            Ch::LcdVis => crate::minipanel::VIS
+                .iter()
+                .map(|v| {
+                    let mut c = v.chars();
+                    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+                })
+                .collect(),
+            Ch::LcdFit => crate::minipanel::FITS.iter().map(|(_, l)| l.to_string()).collect(),
+            Ch::LcdFps => crate::minipanel::FPS.iter().map(|f| format!("{f} кадров/с")).collect(),
+            Ch::LcdRot => st(&["0°", "90°", "180°", "270°"]),
             Ch::MAct => {
                 let mut v: Vec<String> = MOUSE_ACTS.iter().map(|(l, _)| l.to_string()).collect();
                 let cur = self.mbind(self.mbtn, self.mlayer);
@@ -1516,6 +1568,9 @@ impl App {
     /// one until it is dropped down.
     fn shown(&self, ch: Ch) -> Vec<usize> {
         let n = self.opts(ch).len();
+        if Self::drops(ch) && self.ch_open != Some(ch) {
+            return if n == 0 { Vec::new() } else { vec![self.choice(ch).min(n - 1)] };
+        }
         if matches!(ch, Ch::Place | Ch::App) && !self.app_open {
             return if n == 0 { Vec::new() } else { vec![self.choice(ch).min(n - 1)] };
         }
@@ -1529,6 +1584,46 @@ impl App {
     /// Bluetooth devices: paired (`others` false) or found nearby.
     fn bt_devs(&self, others: bool) -> Vec<crate::bt::Dev> {
         self.bt.as_ref().map_or(Vec::new(), |b| b.state.devices.iter().filter(|d| d.paired != others).cloned().collect())
+    }
+
+    /// The choices shown as a list that drops down: closed, only the chosen option.
+    fn drops(ch: Ch) -> bool {
+        matches!(ch, Ch::LcdMode | Ch::LcdLayout | Ch::LcdVis | Ch::LcdFit | Ch::LcdFps | Ch::LcdRot)
+    }
+
+    /// «Мини-экран»: option `i` of `ch` picked.
+    fn lcd_choose(&mut self, ch: Ch, i: usize) {
+        use crate::minipanel as mp;
+        match ch {
+            Ch::LcdMode => {
+                let cur = self.lcd.clone();
+                self.lcd_apply(|| mp::set_mode(&cur, i));
+            }
+            Ch::LcdLayout => self.lcd_apply(|| mp::set_str("layout", mp::LAYOUTS[i].0)),
+            Ch::LcdVis => self.lcd_apply(|| mp::set_str("visualizer", mp::VIS[i])),
+            Ch::LcdFit => self.lcd_apply(|| mp::set_str("fit", mp::FITS[i].0)),
+            Ch::LcdFps => self.lcd_apply(|| mp::set_num("fps", mp::FPS[i])),
+            Ch::LcdRot => self.lcd_apply(|| mp::set_num("rotation", mp::ROTS[i])),
+            _ => {}
+        }
+    }
+
+    fn lcd_bri(&self) -> i32 {
+        if self.drag == Some(Sl::LcdBri) { self.drag_val.round() as i32 } else { self.lcd.brightness }
+    }
+
+    /// Writes a «Мини-экран» setting and reads the config back.
+    fn lcd_apply(&mut self, f: impl FnOnce() -> Result<(), String>) {
+        self.lcd_err = f().err();
+        self.lcd = crate::minipanel::read();
+    }
+
+    /// «Подсветка»: the shows and which one plays, read again.
+    fn shows_refresh(&mut self) {
+        self.shows = crate::minipanel::shows();
+        self.show_on = crate::minipanel::show_running();
+        self.lights_left = crate::minipanel::lights_left();
+        self.show_read = sys::now_ns();
     }
 
     fn ui_scale(&self) -> f64 {
@@ -1559,6 +1654,7 @@ impl App {
             Sl::PBlur => self.pval(1) / crate::look::MAX_BLUR,
             Sl::PBezel => self.pval(2) / crate::look::MAX_BEZEL,
             Sl::PRadius => self.pval(3) / crate::look::MAX_RADIUS,
+            Sl::LcdBri => self.lcd_bri() as f32 / 100.0,
         }
         .clamp(0.0, 1.0)
     }
@@ -1581,7 +1677,8 @@ impl App {
             let muted = self.sound_dev(input).map_or(false, |d| d.mute);
             self.anims.drive(AK::Switch(sw), on(muted), SPR_SWITCH);
         }
-        for sl in [Sl::Blur, Sl::Bezel, Sl::WinBezel, Sl::UiScale, Sl::OutVol, Sl::InVol, Sl::PDim, Sl::PBlur, Sl::PBezel, Sl::PRadius] {
+        self.anims.drive(AK::Switch(Sw::LcdOverlay), on(self.lcd.overlay), SPR_SWITCH);
+        for sl in [Sl::Blur, Sl::Bezel, Sl::WinBezel, Sl::UiScale, Sl::OutVol, Sl::InVol, Sl::PDim, Sl::PBlur, Sl::PBezel, Sl::PRadius, Sl::LcdBri] {
             let k = self.slider_k(sl);
             self.anims.drive(AK::Slider(sl), k, if self.drag == Some(sl) { SPR_DRAG } else { SPR_SLIDE });
         }
@@ -2001,6 +2098,86 @@ impl App {
                     Ctl::Choice(Ch::Band),
                 ));
             }
+            Page::Lcd => {
+                let l = &self.lcd;
+                if !l.present {
+                    v.push((
+                        "Мини-экран не настроен".into(),
+                        String::new(),
+                        "Экраны на водянке или в корпусе (USB 33c3, HONGTAI / LOVINGCOOL) работают через hongtai-panel: установите его, и настройки появятся здесь".into(),
+                        Ctl::None,
+                    ));
+                    return v;
+                }
+                let now = crate::minipanel::MODES[l.mode_idx()].1;
+                let (state, desc) = match (&self.show_on, l.plugged, l.running) {
+                    (Some(s), _, _) => ("Занят шоу".to_string(), format!("Сейчас на нём играет шоу «{s}» из «Подсветки». Когда оно закончится, экран вернётся к своему режиму")),
+                    (None, false, _) => ("Не подключён".to_string(), "Экран не найден: проверьте USB-кабель водянки".to_string()),
+                    (None, true, false) => ("Остановлен".to_string(), "Служба hongtai-panel не запущена: выберите любой режим, и она запустится".to_string()),
+                    (None, true, true) => ("Подключён".to_string(), format!("Сейчас: {now} · {} кадров/с · яркость {} %", l.fps, l.brightness)),
+                };
+                v.push(("Экран".into(), state, desc, Ctl::None));
+                if let Some(e) = &self.lcd_err {
+                    v.push(("Не получилось сохранить".into(), String::new(), e.clone(), Ctl::None));
+                }
+                v.push(("Режим".into(), String::new(), "Что показывать на экране".into(), Ctl::Choice(Ch::LcdMode)));
+                match crate::minipanel::MODES[l.mode_idx()].0 {
+                    "desk" => v.push((
+                        "Экран как монитор".into(),
+                        String::new(),
+                        "Он появляется в «Мониторах» как LCD: поставьте его там, где он стоит на столе, и переносите на него окна".into(),
+                        Ctl::None,
+                    )),
+                    "media" => {
+                        let names: Vec<String> = l.media.iter().map(|p| p.rsplit('/').next().unwrap_or(p).to_string()).collect();
+                        let desc = if names.is_empty() {
+                            "Пока ничего: добавьте картинки и видео в окне hongtai-panel. Картинки сменяют друг друга, видео идёт по кругу".to_string()
+                        } else {
+                            format!("{} · картинки сменяют друг друга, видео идёт по кругу", names.join(", "))
+                        };
+                        v.push(("Фон".into(), String::new(), desc, Ctl::Button(Btn::LcdGui, "Выбрать…")));
+                        v.push(("Масштабирование".into(), String::new(), String::new(), Ctl::Choice(Ch::LcdFit)));
+                        v.push(("Датчики поверх фона".into(), String::new(), "CPU, GPU, RAM и сеть поверх картинки".into(), Ctl::Switch(Sw::LcdOverlay)));
+                    }
+                    "stats" => v.push(("Макет".into(), String::new(), String::new(), Ctl::Choice(Ch::LcdLayout))),
+                    "music" => v.push(("Визуализатор".into(), String::new(), "Рисует звук, который играет в системе".into(), Ctl::Choice(Ch::LcdVis))),
+                    _ => v.push(("Повтор экрана".into(), String::new(), "Какой монитор или окно повторять, спросит окно выбора экрана".into(), Ctl::None)),
+                }
+                v.push(("Частота кадров".into(), String::new(), "Выше — плавнее, но больше нагрузка".into(), Ctl::Choice(Ch::LcdFps)));
+                v.push(("Яркость".into(), format!("{} %", self.lcd_bri()), String::new(), Ctl::Slider(Sl::LcdBri)));
+                v.push(("Поворот".into(), String::new(), "Как экран установлен".into(), Ctl::Choice(Ch::LcdRot)));
+            }
+            Page::Rgb => {
+                let Some(shows) = &self.shows else {
+                    v.push((
+                        "Шоу не установлены".into(),
+                        String::new(),
+                        "Шоу под видео играет edit-lights (~/.local/bin/edit-lights): видео на мини-экране, а подсветка, клавиатура, лента и мониторы — в такт ему".into(),
+                        Ctl::None,
+                    ));
+                    return v;
+                };
+                if shows.is_empty() {
+                    v.push(("Шоу пока нет".into(), String::new(), "edit-lights не нашёл ни одного шоу в своей папке shows".into(), Ctl::None));
+                }
+                for (i, sh) in shows.iter().enumerate().take(u8::MAX as usize) {
+                    let on = self.show_on.as_deref() == Some(sh.name.as_str());
+                    if !sh.has_video {
+                        v.push((sh.title.clone(), String::new(), format!("Нет видео: {}", sh.video), Ctl::None));
+                        continue;
+                    }
+                    let desc = if on { format!("{} · играет по кругу", sh.desc) } else { sh.desc.clone() };
+                    v.push((sh.title.clone(), if on { "Играет".into() } else { String::new() }, desc, Ctl::Button(Btn::Show(i as u8), if on { "Остановить" } else { "Запустить" })));
+                }
+                if self.lights_left {
+                    v.push((
+                        "Подсветка осталась от шоу".into(),
+                        String::new(),
+                        "Шоу оборвалось и не вернуло подсветку: вернуть её такой, какой она была до него".into(),
+                        Ctl::Button(Btn::Restore, "Вернуть"),
+                    ));
+                }
+            }
             Page::About => {
                 v.push((
                     "resc-desk".into(),
@@ -2059,7 +2236,7 @@ impl App {
                 _ => 0,
             };
             let text_w = cw - 2 * CARD_PAD - side_w;
-            let desc = if desc.is_empty() { Vec::new() } else { crate::clipboard::wrap(&desc, false, 6, |t| font::text_width(t, 13.0) > text_w) };
+            let desc = if desc.is_empty() { Vec::new() } else { wrap_desc(&desc, text_w) };
             let mut h = CARD_PAD + 20 + if desc.is_empty() { 0 } else { 3 + desc.len() as i32 * DESC_LINE } + CARD_PAD;
             if let Ctl::Slider(_) = ctl {
                 h += SLIDER_H - 2;
@@ -2114,6 +2291,11 @@ impl App {
                 self.bt = Some(b);
             }
             Page::Sound => self.sound_refresh(),
+            Page::Lcd => {
+                self.lcd = crate::minipanel::read();
+                self.show_on = crate::minipanel::show_running();
+            }
+            Page::Rgb => self.shows_refresh(),
             Page::Wallpaper => self.walls_start(),
             Page::Net => self.hs_refresh(),
             _ => {}
@@ -2145,6 +2327,7 @@ impl App {
                 (k * crate::look::MAX_BEZEL as f64 / step).round() * step
             }
             Sl::PRadius => (k * crate::look::MAX_RADIUS as f64).round(),
+            Sl::LcdBri => (k * 20.0).round() * 5.0,
         };
         // Glass follows the slider at once.
         if let Some(i) = [Sl::PDim, Sl::PBlur, Sl::PBezel, Sl::PRadius].iter().position(|s| *s == sl) {
@@ -2196,8 +2379,32 @@ impl App {
         if !l.view.contains(x, y) {
             return;
         }
-        let Some(row) = l.rows.iter().find(|r| r.card.contains(x, y)) else { return };
+        let hit = l.rows.iter().find(|r| r.card.contains(x, y));
+        if let Some(open) = self.ch_open {
+            if hit.map_or(true, |r| r.ctl != Ctl::Choice(open)) {
+                self.ch_open = None;
+                self.chs[open.idx()] = None;
+            }
+        }
+        let Some(row) = hit else { return };
         match row.ctl {
+            Ctl::Choice(ch) if Self::drops(ch) => {
+                let shown = self.shown(ch);
+                let r = ((y - row.at.y as f64) / DEV_ROW as f64).floor();
+                if r >= 0.0 && (r as usize) < shown.len() {
+                    if self.ch_open == Some(ch) {
+                        let i = shown[r as usize];
+                        self.ch_open = None;
+                        if i != self.choice(ch) {
+                            self.lcd_choose(ch, i);
+                        }
+                    } else {
+                        self.ch_open = Some(ch);
+                    }
+                    // (The rows below move: the selection starts again where it is now.)
+                    self.chs[ch.idx()] = None;
+                }
+            }
             Ctl::Switch(Sw::Frost) => {
                 let on = !self.m.frosted;
                 self.m.frosted = on;
@@ -2222,6 +2429,31 @@ impl App {
                 }
             }
             Ctl::Button(Btn::Update, _) if row.at.contains(x, y) => self.upd_press(),
+            Ctl::Button(Btn::LcdGui, _) if row.at.contains(x, y) => crate::minipanel::open_gui(),
+            Ctl::Button(Btn::Show(i), _) if row.at.contains(x, y) => {
+                let Some(show) = self.shows.as_ref().and_then(|v| v.get(i as usize)).cloned() else { return };
+                if self.show_on.as_deref() == Some(show.name.as_str()) {
+                    crate::minipanel::stop();
+                    self.show_on = None;
+                } else {
+                    if self.show_on.is_some() {
+                        // Another one plays: it hands the lights and screens back first.
+                        let _ = std::process::Command::new(std::env::var("HOME").unwrap_or_default() + "/.local/bin/edit-lights").arg("--stop").status();
+                    }
+                    crate::minipanel::play(&show.name);
+                    self.show_on = Some(show.name);
+                    self.lights_left = false;
+                }
+                self.show_read = sys::now_ns();
+            }
+            Ctl::Button(Btn::Restore, _) if row.at.contains(x, y) => {
+                crate::minipanel::restore();
+                self.lights_left = false;
+            }
+            Ctl::Switch(Sw::LcdOverlay) => {
+                let on = !self.lcd.overlay;
+                self.lcd_apply(|| crate::minipanel::set_bool("overlay", on));
+            }
             Ctl::Switch(sw @ (Sw::OutMute | Sw::InMute)) => {
                 let input = sw == Sw::InMute;
                 if let Some(dev) = self.sound_dev(input) {
@@ -2314,6 +2546,7 @@ impl App {
                         }
                         Ch::Rot => self.mon_cmd(&format!("rot {}", i * 90)),
                         Ch::WallMon => self.wall_mon = i,
+                        Ch::LcdMode | Ch::LcdLayout | Ch::LcdVis | Ch::LcdFit | Ch::LcdFps | Ch::LcdRot => self.lcd_choose(ch, i),
                         Ch::Band => {
                             if self.hs_want.2 != (i == 1) {
                                 self.hs_want.2 = i == 1;
@@ -2520,6 +2753,13 @@ impl App {
             }
             Some(Sl::OutVol | Sl::InVol) => self.sound_refresh(),
             Some(Sl::PDim | Sl::PBlur | Sl::PBezel | Sl::PRadius) => {}
+            Some(Sl::LcdBri) => {
+                let v = self.drag_val.round() as i32;
+                if v != self.lcd.brightness {
+                    self.lcd.brightness = v;
+                    self.lcd_apply(|| crate::minipanel::set_num("brightness", v));
+                }
+            }
             Some(Sl::UiScale) => {
                 if (self.drag_val - self.m.ui_scale).abs() > 1e-9 {
                     self.m.ui_scale = self.drag_val;
@@ -2584,6 +2824,8 @@ pub fn run(args: &[String]) -> i32 {
         Some("wallpaper") | Some("wallpapers") => Page::Wallpaper,
         Some("glass") => Page::Glass,
         Some("mouse") => Page::Mouse,
+        Some("lcd") | Some("screen") => Page::Lcd,
+        Some("rgb") | Some("lights") => Page::Rgb,
         _ => Page::Look,
     };
     crate::font::init();
@@ -2601,7 +2843,7 @@ pub fn run(args: &[String]) -> i32 {
         anims: Anims::default(),
         nav: Drop::at(PAGES.iter().position(|p| p.0 == page).unwrap_or(0) as f32),
         devs: [None, None],
-        chs: [None; 14],
+        chs: [None; 20],
         wall_mon: 0,
         place: 0,
         app_mode: false,
@@ -2636,6 +2878,13 @@ pub fn run(args: &[String]) -> i32 {
         audio: Default::default(),
         pulse_err: None,
         bt: None,
+        lcd: Default::default(),
+        lcd_err: None,
+        ch_open: None,
+        shows: None,
+        show_on: None,
+        lights_left: false,
+        show_read: 0,
     };
     app.refresh();
     let first = app.page;
@@ -2643,6 +2892,10 @@ pub fn run(args: &[String]) -> i32 {
     app.set_page(first);
     let mut dirty = true;
     let mut last = sys::now_ns();
+    // When the window was last drawn: at most 60 times a second. Every pointer move asks for a
+    // picture, and a 240 Hz monitor would have one drawn (~13 ms of CPU each) and blurred under
+    // by the desk 240 times a second — the whole desktop stutters while the mouse moves here.
+    let mut last_draw = 0u64;
     let mut last_state = last;
     app.sync_anims();
     loop {
@@ -2654,11 +2907,14 @@ pub fn run(args: &[String]) -> i32 {
             50
         } else if app.upd_rx.is_some() {
             200
-        } else if app.page == Page::Sound || app.page == Page::Bluetooth || app.page == Page::Net {
+        } else if matches!(app.page, Page::Sound | Page::Bluetooth | Page::Net | Page::Rgb | Page::Lcd) {
             300
         } else {
             1000
         };
+        // Asked to draw but drawn a moment ago: come back when the 60 Hz slot opens.
+        let since = (sys::now_ns() - last_draw) / 1_000_000;
+        let wait = if dirty && since < FRAME_MS { (FRAME_MS - since).max(1) as i32 } else { wait };
         let evs = match win.poll(wait) {
             Ok(e) => e,
             Err(e) => {
@@ -2719,6 +2975,19 @@ pub fn run(args: &[String]) -> i32 {
         if app.page == Page::Sound && app.sound_poll() {
             dirty = true;
         }
+        // A show starting or ending by itself, the screen's service coming up: read again each second.
+        if matches!(app.page, Page::Rgb | Page::Lcd) && app.drag.is_none() && sys::now_ns() - app.show_read > 1_000_000_000 {
+            let before = (app.show_on.clone(), app.lights_left, app.lcd.clone());
+            app.show_on = crate::minipanel::show_running();
+            app.lights_left = crate::minipanel::lights_left();
+            if app.page == Page::Lcd {
+                app.lcd = crate::minipanel::read();
+            }
+            app.show_read = sys::now_ns();
+            if before != (app.show_on.clone(), app.lights_left, app.lcd.clone()) {
+                dirty = true;
+            }
+        }
         if app.bt.as_mut().map_or(false, |b| b.poll()) && app.page == Page::Bluetooth {
             dirty = true;
         }
@@ -2751,7 +3020,8 @@ pub fn run(args: &[String]) -> i32 {
         if app.step_anims(dt) {
             dirty = true;
         }
-        if dirty && win.ready() {
+        if dirty && win.ready() && (sys::now_ns() - last_draw) / 1_000_000 >= FRAME_MS {
+            last_draw = sys::now_ns();
             win.draw(|cv| draw(&app, cv));
             dirty = false;
         }
@@ -2942,8 +3212,59 @@ fn button(cv: &mut Canvas, clip: Rect, xf: Xf, r: Rect, label: &str, hot: f32) {
 /// The window's background: see-through, so the compositor's glass under the window shows
 /// (a light violet-black veil with the accent glowing from the top left). Without glass the
 /// compositor puts its solid frame colour under it.
+thread_local! {
+    /// The background as last made: its size, accent and pixels (a glow worked out per pixel
+    /// costs ~5 ms; it only changes with the window's size or the accent).
+    static BG: std::cell::RefCell<(i32, i32, [u32; 3], Vec<u32>)> = std::cell::RefCell::new((0, 0, [0; 3], Vec::new()));
+    /// Descriptions as wrapped to a width: laying the page out happens on every pointer move.
+    static WRAPS: std::cell::RefCell<std::collections::HashMap<(String, i32), Vec<String>>> = Default::default();
+}
+
+fn wrap_desc(desc: &str, w: i32) -> Vec<String> {
+    WRAPS.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(v) = c.get(&(desc.to_string(), w)) {
+            return v.clone();
+        }
+        if c.len() > 512 {
+            c.clear();
+        }
+        let v = crate::clipboard::wrap(desc, false, 6, |t| font::text_width(t, 13.0) > w);
+        c.insert((desc.to_string(), w), v.clone());
+        v
+    })
+}
+
 fn background(cv: &mut Canvas, w: i32, h: i32) {
     let ac = accent_rgb();
+    let key = ac.map(f32::to_bits);
+    let (w, h) = (w.min(cv.w), h.min(cv.h));
+    let hit = BG.with(|b| {
+        let b = b.borrow();
+        if (b.0, b.1, b.2) != (w, h, key) || b.3.len() != (w * h).max(0) as usize {
+            return false;
+        }
+        for y in 0..h as usize {
+            let row = y * cv.stride;
+            cv.px[row..row + w as usize].copy_from_slice(&b.3[y * w as usize..(y + 1) * w as usize]);
+        }
+        true
+    });
+    if hit {
+        return;
+    }
+    background_paint(cv, w, h, ac);
+    BG.with(|b| {
+        let mut b = b.borrow_mut();
+        let mut v = Vec::with_capacity((w * h).max(0) as usize);
+        for y in 0..h as usize {
+            v.extend_from_slice(&cv.px[y * cv.stride..y * cv.stride + w as usize]);
+        }
+        *b = (w, h, key, v);
+    });
+}
+
+fn background_paint(cv: &mut Canvas, w: i32, h: i32, ac: [f32; 3]) {
     let (gx, gy, gr) = (w as f32 * 0.15, -(h as f32) * 0.1, (w.max(h) as f32) * 0.9);
     for y in 0..h {
         let row = y as usize * cv.stride;
@@ -3089,10 +3410,11 @@ fn draw_page(app: &App, cv: &mut Canvas, l: &Layout) {
                     font::draw_text_w(cv, vclip, xf, r.x + 38, r.y + 23, &name, 13.5, text_color(0.8 + 0.2 * c), r.w - 60, font::W::Semi);
                 }
                 // A list that drops down: its arrow on the first row.
-                if matches!(ch, Ch::Place | Ch::App) && !opts.is_empty() {
+                if (matches!(ch, Ch::Place | Ch::App) || App::drops(ch)) && !opts.is_empty() {
                     let r = dev_rect(row.at, 0);
                     let (cx, cy) = (r.x1() as f32 - 22.0, r.y as f32 + r.h as f32 / 2.0);
-                    let d = if app.app_open { -3.0 } else { 3.0 };
+                    let open = if App::drops(ch) { app.ch_open == Some(ch) } else { app.app_open };
+                    let d = if open { -3.0 } else { 3.0 };
                     let p = |x: f32, y: f32| crate::shell::phys(xf, x, y);
                     let w = 1.6 * xf.scale as f32;
                     cv.line(vclip, p(cx - 5.0, cy - d * 0.5), p(cx, cy + d * 0.5), w, text_color(0.7));

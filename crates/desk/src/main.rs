@@ -44,6 +44,7 @@ mod tray;
 mod render;
 mod server;
 mod settings;
+mod minipanel;
 mod mousepic;
 mod screencopy;
 mod cables;
