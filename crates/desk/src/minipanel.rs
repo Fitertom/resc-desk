@@ -328,10 +328,31 @@ pub fn shows() -> Option<Vec<Show>> {
 
 /// The show playing now (its name), if its process is alive.
 pub fn show_running() -> Option<String> {
-    let s = std::fs::read_to_string(cache().join("running")).ok()?;
-    let (pid, name) = s.split_once('\t')?;
-    let pid: i32 = pid.trim().parse().ok()?;
-    std::path::Path::new(&format!("/proc/{pid}")).exists().then(|| name.trim().to_string())
+    let from_file = (|| {
+        let s = std::fs::read_to_string(cache().join("running")).ok()?;
+        let (pid, name) = s.split_once('\t')?;
+        let pid: i32 = pid.trim().parse().ok()?;
+        std::path::Path::new(&format!("/proc/{pid}")).exists().then(|| name.trim().to_string())
+    })();
+    // The file can be stale (a second start overwrote it and died): then look at the processes.
+    from_file.or_else(player)
+}
+
+/// The show an `edit_lights.py --play NAME` process is playing, if one is alive.
+fn player() -> Option<String> {
+    for e in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(argv) = std::fs::read(e.path().join("cmdline")) else { continue };
+        let argv: Vec<&[u8]> = argv.split(|&b| b == 0).collect();
+        if !argv.iter().take(3).any(|a| a.ends_with(b"edit_lights.py")) {
+            continue;
+        }
+        if let Some(i) = argv.iter().position(|a| *a == b"--play") {
+            if let Some(n) = argv.get(i + 1) {
+                return Some(String::from_utf8_lossy(n).into_owned());
+            }
+        }
+    }
+    None
 }
 
 /// A show ended badly earlier and the lights were left in its colours.

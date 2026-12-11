@@ -2436,15 +2436,14 @@ impl App {
                     crate::minipanel::stop();
                     self.show_on = None;
                 } else {
-                    if self.show_on.is_some() {
-                        // Another one plays: it hands the lights and screens back first.
-                        let _ = std::process::Command::new(std::env::var("HOME").unwrap_or_default() + "/.local/bin/edit-lights").arg("--stop").status();
-                    }
+                    // A show already playing is stopped by the new one first (edit-lights plays one at a time).
                     crate::minipanel::play(&show.name);
                     self.show_on = Some(show.name);
                     self.lights_left = false;
                 }
-                self.show_read = sys::now_ns();
+                // Starting or stopping takes a few seconds: keep the button as pressed until it is done,
+                // or the next look finds the old state and a second press starts it twice.
+                self.show_read = sys::now_ns() + 6_000_000_000;
             }
             Ctl::Button(Btn::Restore, _) if row.at.contains(x, y) => {
                 crate::minipanel::restore();
@@ -2976,7 +2975,7 @@ pub fn run(args: &[String]) -> i32 {
             dirty = true;
         }
         // A show starting or ending by itself, the screen's service coming up: read again each second.
-        if matches!(app.page, Page::Rgb | Page::Lcd) && app.drag.is_none() && sys::now_ns() - app.show_read > 1_000_000_000 {
+        if matches!(app.page, Page::Rgb | Page::Lcd) && app.drag.is_none() && sys::now_ns().saturating_sub(app.show_read) > 1_000_000_000 {
             let before = (app.show_on.clone(), app.lights_left, app.lcd.clone());
             app.show_on = crate::minipanel::show_running();
             app.lights_left = crate::minipanel::lights_left();
@@ -3209,9 +3208,6 @@ fn button(cv: &mut Canvas, clip: Rect, xf: Xf, r: Rect, label: &str, hot: f32) {
     font::draw_text_w(cv, clip, xf, r.x + (r.w - tw) / 2, r.y + 21, label, 13.0, text_color(1.0), r.w, font::W::Semi);
 }
 
-/// The window's background: see-through, so the compositor's glass under the window shows
-/// (a light violet-black veil with the accent glowing from the top left). Without glass the
-/// compositor puts its solid frame colour under it.
 thread_local! {
     /// The background as last made: its size, accent and pixels (a glow worked out per pixel
     /// costs ~5 ms; it only changes with the window's size or the accent).
@@ -3235,6 +3231,9 @@ fn wrap_desc(desc: &str, w: i32) -> Vec<String> {
     })
 }
 
+/// The window's background: see-through, so the compositor's glass under the window shows
+/// (a light violet-black veil with the accent glowing from the top left). Without glass the
+/// compositor puts its solid frame colour under it.
 fn background(cv: &mut Canvas, w: i32, h: i32) {
     let ac = accent_rgb();
     let key = ac.map(f32::to_bits);
