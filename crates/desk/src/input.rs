@@ -167,6 +167,13 @@ fn send_leave(d: &mut Desk, sk: SKey) {
 }
 
 fn send_motion(d: &mut Desk, sk: SKey, time: u32, lx: f64, ly: f64) {
+    // A locked pointer sends no motion (pointer-constraints): the game turns by relative
+    // motion only. Xwayland would take this absolute position as a raw move of that many
+    // pixels, and the camera would jump down-right on every button release (hover then
+    // sends the still pointer's position).
+    if crate::constraint::locked(d) {
+        return;
+    }
     let Some((ck, _)) = client_of(d, sk) else { return };
     let Some(c) = d.clients.get_mut(ck) else { return };
     for i in 0..c.pointers.len() {
