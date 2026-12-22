@@ -36,6 +36,7 @@ pub const EM_PROPERTY_CHANGE: u32 = 0x40_0000;
 pub const CREATE_NOTIFY: u8 = 16;
 pub const DESTROY_NOTIFY: u8 = 17;
 pub const UNMAP_NOTIFY: u8 = 18;
+pub const MAP_NOTIFY: u8 = 19;
 pub const MAP_REQUEST: u8 = 20;
 pub const CONFIGURE_NOTIFY: u8 = 22;
 pub const CONFIGURE_REQUEST: u8 = 23;

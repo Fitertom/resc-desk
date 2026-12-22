@@ -696,10 +696,18 @@ impl Xwm {
             x11::MAP_REQUEST => {
                 // Map once the properties asked for at creation are in (replies come in order).
                 let w = u32_at(e, 8);
-                if self.wins.contains_key(&w) {
+                if let Some(xw) = self.wins.get_mut(&w) {
+                    // Only a managed window asks. Wine makes its windows override-redirect and
+                    // drops that later, which X tells nobody about.
+                    xw.or = false;
                     self.conn().sync(Tag::Map(w));
                 } else {
                     self.conn().map_window(w);
+                }
+            }
+            x11::MAP_NOTIFY => {
+                if let Some(xw) = self.wins.get_mut(&u32_at(e, 8)) {
+                    xw.or = e[12] != 0;
                 }
             }
             x11::CONFIGURE_NOTIFY => {
@@ -834,6 +842,14 @@ impl Xwm {
         let Some(xw) = self.wins.get(&w) else { return false };
         let kinds = [a.type_menu, a.type_dropdown, a.type_popup, a.type_tooltip, a.type_combo, a.type_dnd];
         xw.or || xw.types.iter().any(|t| kinds.contains(t))
+    }
+
+    /// As big as a monitor and nobody's child: a game in fullscreen (Wine shows it
+    /// override-redirect), not a menu. As a menu it would hang on some other program's
+    /// window, and come and go with it.
+    fn covers_monitor(&self, d: &Desk, w: Xid) -> bool {
+        let Some(xw) = self.wins.get(&w) else { return false };
+        xw.transient == 0 && d.outputs.iter().any(|o| covers((xw.geo.2, xw.geo.3), (o.lw(), o.lh())))
     }
 
     fn configure_request(&mut self, d: &mut Desk, e: &[u8; 32]) {
@@ -998,7 +1014,7 @@ impl Xwm {
         }
         d.surfaces[sk].xwin = w;
         self.wins.get_mut(&w).unwrap().surf = Some(sk);
-        if self.popup_like(w) {
+        if self.popup_like(w) && !self.covers_monitor(d, w) {
             if let Some(parent) = self.pick_parent(d, w) {
                 let xw = &self.wins[&w];
                 let s = &mut d.surfaces[sk];
@@ -1358,6 +1374,10 @@ pub fn xwayland_gone(d: &mut Desk, why: &str) {
 
 /// WM_NORMAL_HINTS of a program that can be resized below a `lw`×`lh` monitor: a smallest
 /// size under it and no fixed size. A game in borderless fullscreen says neither.
+fn covers(size: (i32, i32), monitor: (i32, i32)) -> bool {
+    size.0 >= monitor.0 && size.1 >= monitor.1
+}
+
 fn resizable(min: (i32, i32), max: (i32, i32), lw: i32, lh: i32) -> bool {
     let fixed = max.0 > 0 && max.0 <= min.0 && max.1 <= min.1;
     min.0 > 0 && min.1 > 0 && min.0 < lw && min.1 < lh && !fixed
@@ -1372,5 +1392,12 @@ mod resizable_tests {
         // A game: no hints, or one fixed size.
         assert!(!super::resizable((0, 0), (0, 0), 3440, 1440));
         assert!(!super::resizable((3440, 1440), (3440, 1440), 3440, 1440));
+    }
+
+    #[test]
+    fn a_fullscreen_game_is_no_menu() {
+        assert!(super::covers((3440, 1440), (3440, 1440)));
+        assert!(!super::covers((300, 500), (3440, 1440)));
+        assert!(!super::covers((3440, 40), (3440, 1440)));
     }
 }
