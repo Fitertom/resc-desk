@@ -975,29 +975,30 @@ pub fn key(d: &mut Desk, code: u32, pressed: bool, time: u32) {
     if !pressed && bit == M_ALT && d.overlay.switcher.is_some() && d.seat.held & M_ALT == 0 {
         shell::switcher_commit(d);
     }
-    if !pressed {
-        if let Some(i) = d.seat.swallowed.iter().position(|k| *k == code) {
-            d.seat.swallowed.swap_remove(i);
-            send_mods(d, false);
+    // A key is a program's or ours for as long as it is down, whatever opens or closes
+    // meanwhile. `seat.keys` holds the programs' ones: a window that gets the keyboard is told
+    // they are down (Blender repeats them until it sees them let go), so a key of ours (Enter
+    // in the start menu) is never among them, and the release of a program's key always
+    // reaches it (Win let go opens the start menu over the window that saw it pressed).
+    if pressed {
+        d.seat.swallowed.retain(|k| *k != code);
+        if shortcut(d, code) || crate::snip::key(d, code, true) || crate::sharepick::key(d, code, true) || shell::menu_key(d, code, true) {
+            d.seat.keys.retain(|k| *k != code);
+            if !d.seat.swallowed.contains(&code) {
+                d.seat.swallowed.push(code);
+            }
             return;
         }
-    }
-    if pressed && shortcut(d, code) {
-        d.seat.swallowed.push(code);
-        return;
-    }
-    if pressed {
         if !d.seat.keys.contains(&code) {
             d.seat.keys.push(code);
         }
     } else {
+        d.seat.swallowed.retain(|k| *k != code);
+        if !d.seat.keys.contains(&code) {
+            send_mods(d, false);
+            return;
+        }
         d.seat.keys.retain(|k| *k != code);
-    }
-    if crate::snip::key(d, code, pressed) || crate::sharepick::key(d, code, pressed) {
-        return;
-    }
-    if shell::menu_key(d, code, pressed) {
-        return;
     }
     if let Some(sk) = d.seat.kb_focus {
         if let Some((ck, _)) = client_of(d, sk) {
