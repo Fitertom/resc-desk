@@ -269,6 +269,13 @@ fn stop(d: &mut Desk, owner: u16) {
     }
 }
 
+/// Every autoclicker and macro stops (another VT is shown).
+pub fn stop_all(d: &mut Desk) {
+    while let Some(o) = d.mouse.jobs.first().map(|j| j.owner) {
+        stop(d, o);
+    }
+}
+
 fn emit(d: &mut Desk, e: Ev, t: u32) {
     match e {
         Ev::Key(c, p) => crate::input::key(d, c, p, t),

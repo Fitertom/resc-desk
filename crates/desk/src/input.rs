@@ -931,7 +931,8 @@ pub fn key(d: &mut Desk, code: u32, pressed: bool, time: u32) {
     let bit = mod_bit(code);
     if pressed {
         d.seat.held |= bit;
-    } else {
+    } else if bit != 0 && !d.seat.keys.iter().chain(&d.seat.swallowed).any(|k| *k != code && mod_bit(*k) == bit) {
+        // (Not while the other Shift, Ctrl… is still down.)
         d.seat.held &= !bit;
     }
     // During a drag: Esc cancels it; Shift / Ctrl change copy ↔ move.
@@ -987,6 +988,8 @@ pub fn key(d: &mut Desk, code: u32, pressed: bool, time: u32) {
             if !d.seat.swallowed.contains(&code) {
                 d.seat.swallowed.push(code);
             }
+            // Ctrl pressed over an open menu still counts for a click after it closes.
+            send_mods(d, false);
             return;
         }
         if !d.seat.keys.contains(&code) {
